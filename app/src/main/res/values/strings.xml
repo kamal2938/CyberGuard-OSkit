@@ -1,0 +1,35 @@
+<resources>
+    <string name="app_name">CyberGuard EDR</string>
+    <string name="term_init_header">CyberGuard Linux OS</string>
+    <string name="term_bash_badge">EDR v2.4</string>
+    <string name="term_setup_instruction">Connect your Telegram Bot to receive real-time scan reports.</string>
+    <string name="term_label_bot_token">Telegram Bot Token</string>
+    <string name="term_placeholder_bot_token">Paste Bot Token here</string>
+    <string name="term_label_chat_id">Telegram Chat ID</string>
+    <string name="term_placeholder_chat_id">Paste Chat ID here</string>
+    <string name="term_auth_error">Please enter both Bot Token and Chat ID.</string>
+    <string name="term_btn_save_boot">Save &amp; Activate Bot</string>
+    <string name="term_modal_header">System Notification</string>
+    <string name="term_modal_ok">ACTIVE</string>
+    <string name="term_modal_title">Telegram Bot Connected</string>
+    <string name="term_modal_body">Your Telegram Bot Token and Chat ID are active. All full system scan reports will be sent automatically.</string>
+    <string name="term_btn_launch_dashboard">Go to Workstation</string>
+    <string name="term_dashboard_header">cyberguard@linux-edr</string>
+    <string name="term_btn_config_api">Bot Setup</string>
+    <string name="term_stat_sys_status">SYSTEM</string>
+    <string name="term_stat_net_ip">PUBLIC IP</string>
+    <string name="term_stat_backdoor_ports">PORTS</string>
+    <string name="term_stat_total_logs">REPORTS</string>
+    <string name="term_btn_run_scan">RUN FULL SYSTEM SCAN</string>
+    <string name="term_btn_executing_scan">SCANNING SYSTEM...</string>
+    <string name="term_tab_console">Workstation</string>
+    <string name="term_tab_modules">Modules</string>
+    <string name="term_tab_logfile">Reports</string>
+    <string name="term_tab_bot">Bot API</string>
+    <string name="term_logfile_header">Saved Forensic Reports</string>
+    <string name="term_btn_download_log">Save .log</string>
+    <string name="term_btn_share_log">Share</string>
+    <string name="term_btn_clear_log">Clear</string>
+    <string name="cd_toggle_token_visibility">Toggle Bot Token visibility</string>
+    <string name="cd_clear_mounted_files">Clear selected files</string>
+</resources>

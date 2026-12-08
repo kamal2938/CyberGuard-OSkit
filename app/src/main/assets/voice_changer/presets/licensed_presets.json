@@ -1,0 +1,80 @@
+{
+  "schema_version": "1.0",
+  "model_id": "cyberguard-vc-dsp-v1",
+  "sample_rate": 16000,
+  "embedding_dim": 8,
+  "presets": [
+    {
+      "preset_id": "male_01",
+      "category": "Male",
+      "display_name": "Deep Studio Baritone",
+      "license_source": "CyberGuard-Synthetic-Audio-CC0-v1",
+      "sample_rate": 16000,
+      "model_id": "cyberguard-vc-dsp-v1",
+      "pitch_ratio": 0.80,
+      "formant_shift": 0.86,
+      "brightness": -0.14,
+      "embedding_vector": [-0.52, -0.34, 0.28, 0.84, -0.21, 0.19, -0.44, 0.62]
+    },
+    {
+      "preset_id": "male_02",
+      "category": "Male",
+      "display_name": "Warm Narrative Tenor",
+      "license_source": "CyberGuard-Synthetic-Audio-CC0-v1",
+      "sample_rate": 16000,
+      "model_id": "cyberguard-vc-dsp-v1",
+      "pitch_ratio": 0.90,
+      "formant_shift": 0.94,
+      "brightness": 0.06,
+      "embedding_vector": [-0.28, -0.15, 0.42, 0.78, -0.11, 0.31, -0.18, 0.54]
+    },
+    {
+      "preset_id": "female_01",
+      "category": "Female",
+      "display_name": "Clear Studio Alto",
+      "license_source": "CyberGuard-Synthetic-Audio-CC0-v1",
+      "sample_rate": 16000,
+      "model_id": "cyberguard-vc-dsp-v1",
+      "pitch_ratio": 1.24,
+      "formant_shift": 1.14,
+      "brightness": 0.18,
+      "embedding_vector": [0.46, 0.38, 0.21, 0.89, 0.33, -0.16, 0.41, 0.59]
+    },
+    {
+      "preset_id": "female_02",
+      "category": "Female",
+      "display_name": "Bright Lyric Soprano",
+      "license_source": "CyberGuard-Synthetic-Audio-CC0-v1",
+      "sample_rate": 16000,
+      "model_id": "cyberguard-vc-dsp-v1",
+      "pitch_ratio": 1.38,
+      "formant_shift": 1.22,
+      "brightness": 0.24,
+      "embedding_vector": [0.64, 0.51, 0.17, 0.93, 0.48, -0.22, 0.55, 0.67]
+    },
+    {
+      "preset_id": "neutral_01",
+      "category": "Neutral",
+      "display_name": "Neutral Reference Studio",
+      "license_source": "CyberGuard-Synthetic-Audio-CC0-v1",
+      "sample_rate": 16000,
+      "model_id": "cyberguard-vc-dsp-v1",
+      "pitch_ratio": 1.00,
+      "formant_shift": 1.00,
+      "brightness": 0.00,
+      "embedding_vector": [0.05, 0.04, 0.12, 0.96, 0.02, 0.08, 0.03, 0.24]
+    },
+    {
+      "preset_id": "neutral_02",
+      "category": "Neutral",
+      "display_name": "Balanced Comms Operator",
+      "license_source": "CyberGuard-Synthetic-Audio-CC0-v1",
+      "sample_rate": 16000,
+      "model_id": "cyberguard-vc-dsp-v1",
+      "pitch_ratio": 1.08,
+      "formant_shift": 1.04,
+      "brightness": 0.10,
+      "embedding_vector": [0.18, 0.12, 0.26, 0.91, 0.14, 0.09, 0.17, 0.43]
+    }
+  ]
+}

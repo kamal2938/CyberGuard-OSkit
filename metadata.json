@@ -1,0 +1,6 @@
+{
+  "name": "CyberGuard EDR",
+  "description": "Linux Terminal Endpoint Detection, Phone Health Scanner & Smart Personal Finance with Telegram Bot and Google Sheet Cloud Database sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
