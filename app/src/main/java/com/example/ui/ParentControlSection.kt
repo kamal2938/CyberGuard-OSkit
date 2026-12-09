@@ -1,17 +1,7 @@
 package com.example.ui
 
-import android.app.DownloadManager
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.net.Uri
-import android.os.Build
-import android.os.Environment
-import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -81,7 +71,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -99,6 +88,7 @@ import com.example.BuildConfig
 import com.example.domain.AppReleaseConfig
 import com.example.domain.ChildFeaturePolicy
 import com.example.domain.ControlledDeviceRecord
+import com.example.domain.InAppUpdateManager
 import com.example.domain.RemoteDeviceControlClient
 import com.example.ui.theme.AmberBadgeBg
 import com.example.ui.theme.AmberWarning
@@ -1932,7 +1922,7 @@ private fun UpdateRolloutFormContent(
 
             if (targetableDevices.isEmpty()) {
                 Text(
-                    text = "This Parent phone is targeted in 'Test Parent Only'. Tap Sync to load Child phones too.",
+                    text = "Tap Sync to load registered devices.",
                     color = SlateMuted,
                     fontSize = 11.sp,
                     fontFamily = CleanUiFontFamily
@@ -1999,7 +1989,7 @@ private fun UpdateRolloutFormContent(
     }
 
     PolicySwitchRow(
-        label = "Force Update (Client cannot dismiss prompt)",
+        label = "Mark Release as Mandatory (Server Metadata)",
         checked = forceUpdateChecked,
         isDanger = true
     ) {
@@ -2207,9 +2197,14 @@ private fun ParentScriptAndPinPane(
         Button(
             onClick = {
                 onChangeParentPin(currentPin, newPin, confirmPin)
-                currentPin = ""
-                newPin = ""
-                confirmPin = ""
+                if (currentPin.isNotBlank() &&
+                    RemoteDeviceControlClient.isValidPinFormat(newPin) &&
+                    newPin.trim() == confirmPin.trim()
+                ) {
+                    currentPin = ""
+                    newPin = ""
+                    confirmPin = ""
+                }
             },
             modifier = Modifier
                 .fillMaxWidth()
@@ -2346,6 +2341,311 @@ fun ChildAppPausedScreen(
                     fontWeight = FontWeight.ExtraBold,
                     fontSize = 14.sp
                 )
+            }
+        }
+    }
+}
+
+@Composable
+fun InAppUpdaterDialog(
+    release: AppReleaseConfig,
+    isDownloading: Boolean,
+    progressPct: Int,
+    downloadedBytes: Long,
+    totalBytes: Long,
+    stageText: String,
+    errorText: String?,
+    hasDownloadedApk: Boolean,
+    needsInstallPermission: Boolean,
+    onStartDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstallNow: () -> Unit,
+    onOpenInstallPermissionSettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val safePct = progressPct.coerceIn(0, 100)
+    val sizeSummary = when {
+        totalBytes > 0L -> "${InAppUpdateManager.formatBytesMb(downloadedBytes)} / ${InAppUpdateManager.formatBytesMb(totalBytes)}"
+        downloadedBytes > 0L -> InAppUpdateManager.formatBytesMb(downloadedBytes)
+        else -> ""
+    }
+
+    Dialog(
+        onDismissRequest = { if (!isDownloading) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isDownloading,
+            dismissOnClickOutside = !isDownloading,
+            usePlatformDefaultWidth = false
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 420.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(TerminalCardBg)
+                .border(1.dp, PhosphorEmerald.copy(alpha = 0.7f), RoundedCornerShape(16.dp))
+                .padding(18.dp)
+                .testTag("in_app_updater_dialog"),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(EmeraldBadgeBg)
+                            .border(1.dp, PhosphorEmerald.copy(alpha = 0.6f), RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.SystemUpdate,
+                            contentDescription = "In-App Update",
+                            tint = PhosphorEmerald,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = "CyberGuard Update v${release.latestVersionName}",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontFamily = CleanUiFontFamily,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = "Installed v${BuildConfig.VERSION_NAME} (Code ${BuildConfig.VERSION_CODE}) -> v${release.latestVersionName} (Code ${release.latestVersionCode})",
+                            color = CyanLight,
+                            fontSize = 11.sp,
+                            fontFamily = CleanUiFontFamily
+                        )
+                    }
+                }
+                if (!isDownloading) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .testTag("close_updater_dialog_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Close Updater",
+                            tint = SlateText
+                        )
+                    }
+                }
+            }
+
+            if (release.releaseNotes.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(TerminalCardElevated)
+                        .border(1.dp, TerminalBorder, RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = release.releaseNotes,
+                        color = SlateText,
+                        fontSize = 12.sp,
+                        fontFamily = CleanUiFontFamily,
+                        lineHeight = 17.sp
+                    )
+                }
+            }
+
+            // Live 0% -> 100% Progress Box inside the app
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(TerminalInputBg)
+                    .border(
+                        1.dp,
+                        if (errorText != null) ThreatRed.copy(alpha = 0.6f)
+                        else if (safePct >= 100) PhosphorEmerald.copy(alpha = 0.7f)
+                        else CyberCyan.copy(alpha = 0.45f),
+                        RoundedCornerShape(12.dp)
+                    )
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stageText.ifBlank { "Ready for direct in-app update" },
+                        color = if (errorText != null) ThreatRed else if (safePct >= 100) PhosphorEmerald else Color.White,
+                        fontSize = 12.sp,
+                        fontFamily = CleanUiFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    )
+                    Text(
+                        text = "$safePct%",
+                        color = if (safePct >= 100) PhosphorEmerald else CyberCyan,
+                        fontSize = 15.sp,
+                        fontFamily = FiraCodeFontFamily,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.testTag("updater_progress_pct_text")
+                    )
+                }
+
+                LinearProgressIndicator(
+                    progress = { safePct / 100f },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = if (safePct >= 100) PhosphorEmerald else CyberCyan,
+                    trackColor = Color(0xFF1E293B)
+                )
+
+                if (sizeSummary.isNotBlank()) {
+                    Text(
+                        text = "Downloaded: $sizeSummary",
+                        color = SlateMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FiraCodeFontFamily
+                    )
+                }
+            }
+
+            if (!errorText.isNullOrBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.WarningAmber,
+                        contentDescription = null,
+                        tint = ThreatRed,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = errorText,
+                        color = ThreatRed,
+                        fontSize = 11.sp,
+                        fontFamily = CleanUiFontFamily,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            when {
+                isDownloading -> {
+                    OutlinedButton(
+                        onClick = onCancelDownload,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 46.dp)
+                            .testTag("cancel_in_app_update_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, RedButtonBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = ThreatRed)
+                    ) {
+                        Text("Cancel Download", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+
+                needsInstallPermission && hasDownloadedApk -> {
+                    Button(
+                        onClick = onOpenInstallPermissionSettings,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("allow_unknown_sources_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AmberWarning,
+                            contentColor = Color.Black
+                        )
+                    ) {
+                        Icon(imageVector = Icons.Outlined.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Allow App Install Permission",
+                            fontFamily = CleanUiFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.sp
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onInstallNow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, PhosphorEmerald.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = PhosphorEmerald)
+                    ) {
+                        Text("I Allowed It — Install Now", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+
+                hasDownloadedApk && safePct >= 100 -> {
+                    Button(
+                        onClick = onInstallNow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("install_downloaded_apk_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PhosphorEmerald,
+                            contentColor = Color.Black
+                        )
+                    ) {
+                        Icon(imageVector = Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Install Update (100% Ready)",
+                            fontFamily = CleanUiFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+
+                else -> {
+                    Button(
+                        onClick = onStartDownload,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("start_in_app_update_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PhosphorEmerald,
+                            contentColor = Color.Black
+                        )
+                    ) {
+                        Icon(imageVector = Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (errorText != null) "Retry In-App Update" else "Download & Install Inside App",
+                            fontFamily = CleanUiFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
             }
         }
     }

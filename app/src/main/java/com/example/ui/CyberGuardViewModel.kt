@@ -3,6 +3,7 @@ package com.example.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.widget.Toast
@@ -22,6 +23,7 @@ import com.example.domain.ChildFeaturePolicy
 import com.example.domain.ControlledDeviceRecord
 import com.example.domain.ForensicScanner
 import com.example.domain.GoogleSheetDatabaseClient
+import com.example.domain.InAppUpdateManager
 import com.example.domain.LiveBackgroundAuditSnapshot
 import com.example.domain.LiveHardwareDetails
 import com.example.domain.LiveTelemetryPoint
@@ -32,6 +34,7 @@ import com.example.domain.RemoteDeviceControlClient
 import com.example.domain.StorageIoAuditResult
 import com.example.domain.UptimeLoadAuditResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -42,6 +45,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -152,8 +156,16 @@ data class CyberGuardUiState(
     val appReleaseConfig: AppReleaseConfig = AppReleaseConfig(),
     val serverScriptVersion: Int = RemoteDeviceControlClient.REQUIRED_SCRIPT_VERSION,
     val showParentDeployPopup: Boolean = false,
-    val showAppUpdateDialog: Boolean = false,
-    val hasUpdateBanner: Boolean = false,
+    val isAppUpdateAvailable: Boolean = false,
+    val showInAppUpdaterSheet: Boolean = false,
+    val isDownloadingUpdate: Boolean = false,
+    val updateDownloadProgressPct: Int = 0,
+    val updateDownloadedBytes: Long = 0L,
+    val updateTotalBytes: Long = 0L,
+    val updateStageText: String = "",
+    val updateErrorText: String? = null,
+    val downloadedApkPath: String? = null,
+    val needsInstallPermission: Boolean = false,
     val isControlScriptCopied: Boolean = false,
     val googleSheetUrl: String = "",
     val isGoogleSheetConnected: Boolean = false,
@@ -330,6 +342,7 @@ class CyberGuardViewModel(
     val uiState: StateFlow<CyberGuardUiState> = _uiState.asStateFlow()
 
     private val isSamplingTelemetry = AtomicBoolean(false)
+    private var updateDownloadJob: Job? = null
 
     val scanLogs: StateFlow<List<ScanLogEntity>> = repository.allLogs.stateIn(
         scope = viewModelScope,
@@ -362,7 +375,7 @@ class CyberGuardViewModel(
         val savedPinHint = repository.isServerPinConfiguredHint() || repository.getSavedParentPinHash().isNotBlank()
         val cachedPolicy = repository.getCachedChildPolicy()
         val cachedRelease = repository.getCachedAppRelease()
-        val updateAvailable = !savedIsParent && cachedRelease.isUpdateAvailableForDevice(BuildConfig.VERSION_CODE, devId)
+        val cachedUpdateAvailable = cachedRelease.isUpdateAvailableForDevice(BuildConfig.VERSION_CODE, devId)
 
         _uiState.update {
             it.copy(
@@ -373,8 +386,7 @@ class CyberGuardViewModel(
                 isServerPinConfigured = savedPinHint,
                 childFeaturePolicy = cachedPolicy,
                 appReleaseConfig = cachedRelease,
-                hasUpdateBanner = cachedRelease.isUpdateAvailableForDevice(BuildConfig.VERSION_CODE, devId),
-                showAppUpdateDialog = false
+                isAppUpdateAvailable = cachedUpdateAvailable
             )
         }
 
@@ -2652,13 +2664,17 @@ class CyberGuardViewModel(
                     childFeaturePolicy = resolvedPolicy,
                     appReleaseConfig = res.appRelease,
                     lastControlSyncTime = nowStr,
-                    hasUpdateBanner = hasUpdate,
-                    showAppUpdateDialog = when {
-                        !hasUpdate -> false
-                        !cur.isParentDevice && res.appRelease.forceUpdate -> true
-                        else -> cur.showAppUpdateDialog
-                    }
+                    isAppUpdateAvailable = hasUpdate
                 )
+            }
+            if (hasUpdate) {
+                val alreadyNotifiedVer = repository.getLastNotifiedVersionCode()
+                if (res.appRelease.latestVersionCode > alreadyNotifiedVer && !_uiState.value.isDownloadingUpdate) {
+                    InAppUpdateManager.postUpdateAvailableNotification(appContext, res.appRelease)
+                    repository.saveLastNotifiedVersionCode(res.appRelease.latestVersionCode)
+                }
+            } else {
+                InAppUpdateManager.clearUpdateNotification(appContext)
             }
             enforceEffectivePolicyOnUi()
         }
@@ -2754,6 +2770,7 @@ class CyberGuardViewModel(
                 _uiState.update {
                     it.copy(
                         isParentFetching = false,
+                        isParentModeUnlocked = if (res.unauthorized) false else it.isParentModeUnlocked,
                         parentPanelMessage = res.message,
                         isParentPanelError = true
                     )
@@ -2792,6 +2809,7 @@ class CyberGuardViewModel(
                 _uiState.update {
                     it.copy(
                         isParentFetching = false,
+                        isParentModeUnlocked = if (res.unauthorized) false else it.isParentModeUnlocked,
                         parentPanelMessage = res.message,
                         isParentPanelError = true
                     )
@@ -2825,7 +2843,10 @@ class CyberGuardViewModel(
         }
         if (!RemoteDeviceControlClient.isValidDownloadUrl(apkUrl)) {
             _uiState.update {
-                it.copy(parentPanelMessage = "APK Download URL must start with https://", isParentPanelError = true)
+                it.copy(
+                    parentPanelMessage = "Enter a direct HTTPS APK URL (e.g., https://github.com/.../releases/download/.../app.apk)",
+                    isParentPanelError = true
+                )
             }
             return
         }
@@ -2834,7 +2855,7 @@ class CyberGuardViewModel(
         if (normalizedScope == "SELECTED" && cleanAllowedIds.isEmpty()) {
             _uiState.update {
                 it.copy(
-                    parentPanelMessage = "Select at least one device (or tap 'Test Parent Only') to deploy.",
+                    parentPanelMessage = "Select at least one device (or tap 'Test Parent') to deploy.",
                     isParentPanelError = true
                 )
             }
@@ -2856,26 +2877,29 @@ class CyberGuardViewModel(
                 repository.saveCachedAppRelease(cfg)
                 val curDeviceId = _uiState.value.deviceId
                 val hasUpdateForThisDevice = cfg.isUpdateAvailableForDevice(BuildConfig.VERSION_CODE, curDeviceId)
-                val isParentTestOnly = normalizedScope == "SELECTED" && cleanAllowedIds == listOf(curDeviceId)
                 _uiState.update {
                     it.copy(
                         isParentFetching = false,
                         appReleaseConfig = cfg,
                         showParentDeployPopup = false,
-                        hasUpdateBanner = hasUpdateForThisDevice,
-                        showAppUpdateDialog = if (isParentTestOnly && hasUpdateForThisDevice) true else it.showAppUpdateDialog,
-                        parentPanelMessage = if (isParentTestOnly && hasUpdateForThisDevice) {
-                            "Update staged for THIS Parent phone only! Tap Exit -> 'Download & Update APK' to install & test."
+                        isAppUpdateAvailable = hasUpdateForThisDevice,
+                        parentPanelMessage = if (hasUpdateForThisDevice) {
+                            "${res.message} Update notification sent to target phone(s)."
                         } else {
                             res.message
                         },
                         isParentPanelError = false
                     )
                 }
+                if (hasUpdateForThisDevice) {
+                    InAppUpdateManager.postUpdateAvailableNotification(appContext, cfg)
+                    repository.saveLastNotifiedVersionCode(cfg.latestVersionCode)
+                }
             } else {
                 _uiState.update {
                     it.copy(
                         isParentFetching = false,
+                        isParentModeUnlocked = if (res.unauthorized) false else it.isParentModeUnlocked,
                         parentPanelMessage = res.message,
                         isParentPanelError = true
                     )
@@ -2886,6 +2910,12 @@ class CyberGuardViewModel(
 
     fun changeParentPin(currentPin: String, newPin: String, confirmPin: String) {
         val url = repository.getControlServerUrl().ifBlank { _uiState.value.controlServerUrl.trim() }
+        if (!GoogleSheetDatabaseClient.isValidWebhookUrl(url)) {
+            _uiState.update {
+                it.copy(parentPanelMessage = "Connect a valid Control Web App URL first.", isParentPanelError = true)
+            }
+            return
+        }
         val oldHash = RemoteDeviceControlClient.sha256PinHash(currentPin.trim())
         val savedHash = repository.getSavedParentPinHash()
         if (savedHash.isNotBlank() && oldHash != savedHash) {
@@ -2982,15 +3012,232 @@ class CyberGuardViewModel(
         }
     }
 
-    fun openAppUpdateDialog() {
-        _uiState.update { it.copy(showAppUpdateDialog = true) }
+    // =========================================================================
+    // IN-APP NOTIFICATION + 0-100% STREAMING APK SELF-UPDATER
+    // =========================================================================
+
+    fun handleNotificationLaunchIntent(intent: Intent?) {
+        if (intent == null) return
+        val shouldOpen = intent.getBooleanExtra(InAppUpdateManager.EXTRA_OPEN_IN_APP_UPDATER, false)
+        if (!shouldOpen) return
+        val autoStart = intent.getBooleanExtra(InAppUpdateManager.EXTRA_AUTO_START_DOWNLOAD, false)
+        intent.removeExtra(InAppUpdateManager.EXTRA_OPEN_IN_APP_UPDATER)
+        intent.removeExtra(InAppUpdateManager.EXTRA_AUTO_START_DOWNLOAD)
+        openInAppUpdater(autoStart = autoStart)
     }
 
-    fun dismissAppUpdateDialog() {
-        if (_uiState.value.appReleaseConfig.forceUpdate && !_uiState.value.isParentDevice) {
+    fun onNotificationPermissionGranted() {
+        val state = _uiState.value
+        if (state.isAppUpdateAvailable && !state.isDownloadingUpdate) {
+            InAppUpdateManager.postUpdateAvailableNotification(appContext, state.appReleaseConfig)
+            repository.saveLastNotifiedVersionCode(state.appReleaseConfig.latestVersionCode)
+        }
+    }
+
+    fun openInAppUpdater(autoStart: Boolean = false) {
+        val state = _uiState.value
+        val existingApk = state.downloadedApkPath?.let { File(it) }?.takeIf { it.exists() }
+        _uiState.update {
+            it.copy(
+                showParentControlModal = false,
+                showInAppUpdaterSheet = true,
+                updateErrorText = null,
+                needsInstallPermission = false,
+                updateStageText = when {
+                    it.isDownloadingUpdate -> it.updateStageText
+                    existingApk != null && it.updateDownloadProgressPct >= 100 -> "Ready to install (100%)"
+                    else -> "Ready to download v${it.appReleaseConfig.latestVersionName} inside CyberGuard"
+                }
+            )
+        }
+        if (autoStart && !_uiState.value.isDownloadingUpdate && existingApk == null) {
+            startInAppApkDownload()
+        } else if (autoStart && existingApk != null && _uiState.value.updateDownloadProgressPct >= 100) {
+            installDownloadedApk()
+        }
+    }
+
+    fun dismissInAppUpdater() {
+        if (_uiState.value.isDownloadingUpdate) return
+        _uiState.update {
+            it.copy(
+                showInAppUpdaterSheet = false,
+                updateErrorText = null
+            )
+        }
+    }
+
+    fun startInAppApkDownload() {
+        val release = _uiState.value.appReleaseConfig
+        if (_uiState.value.isDownloadingUpdate) return
+        if (!RemoteDeviceControlClient.isValidDownloadUrl(release.apkDownloadUrl)) {
+            _uiState.update {
+                it.copy(
+                    updateErrorText = "Direct APK download URL is not configured.",
+                    updateStageText = "Download unavailable"
+                )
+            }
             return
         }
-        _uiState.update { it.copy(showAppUpdateDialog = false) }
+
+        updateDownloadJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isDownloadingUpdate = true,
+                updateDownloadProgressPct = 0,
+                updateDownloadedBytes = 0L,
+                updateTotalBytes = 0L,
+                updateStageText = "Connecting to release server (0%)...",
+                updateErrorText = null,
+                downloadedApkPath = null,
+                needsInstallPermission = false
+            )
+        }
+
+        updateDownloadJob = viewModelScope.launch {
+            InAppUpdateManager.updateDownloadProgressNotification(appContext, release, 0, 0L, 0L)
+            val result = InAppUpdateManager.downloadApkDirect(
+                context = appContext,
+                release = release,
+                onProgress = { pct, downloaded, total ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            updateDownloadProgressPct = pct,
+                            updateDownloadedBytes = downloaded,
+                            updateTotalBytes = if (total > 0L) total else 0L,
+                            updateStageText = if (pct >= 100) {
+                                "Download complete (100%) — Verifying APK..."
+                            } else {
+                                "Downloading update inside app ($pct%)..."
+                            }
+                        )
+                    }
+                    InAppUpdateManager.updateDownloadProgressNotification(
+                        context = appContext,
+                        release = release,
+                        progressPct = pct,
+                        downloadedBytes = downloaded,
+                        totalBytes = total
+                    )
+                }
+            )
+
+            result.onSuccess { apkFile ->
+                _uiState.update {
+                    it.copy(
+                        isDownloadingUpdate = false,
+                        updateDownloadProgressPct = 100,
+                        updateDownloadedBytes = apkFile.length(),
+                        updateTotalBytes = apkFile.length(),
+                        downloadedApkPath = apkFile.absolutePath,
+                        updateStageText = "Download 100% complete — Starting installer...",
+                        updateErrorText = null
+                    )
+                }
+                InAppUpdateManager.postDownloadReadyNotification(appContext, release)
+                installDownloadedApk()
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    InAppUpdateManager.clearUpdateNotification(appContext)
+                    _uiState.update {
+                        it.copy(
+                            isDownloadingUpdate = false,
+                            updateDownloadProgressPct = 0,
+                            updateStageText = "Download cancelled",
+                            updateErrorText = null
+                        )
+                    }
+                } else {
+                    val msg = err.localizedMessage ?: "Failed to download APK inside app."
+                    InAppUpdateManager.postDownloadFailedNotification(appContext, release, msg)
+                    _uiState.update {
+                        it.copy(
+                            isDownloadingUpdate = false,
+                            updateStageText = "Download failed",
+                            updateErrorText = msg
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelInAppApkDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        InAppUpdateManager.clearUpdateNotification(appContext)
+        _uiState.update {
+            it.copy(
+                isDownloadingUpdate = false,
+                updateDownloadProgressPct = 0,
+                updateStageText = "Download cancelled",
+                updateErrorText = null
+            )
+        }
+    }
+
+    fun installDownloadedApk() {
+        val path = _uiState.value.downloadedApkPath ?: return
+        val apkFile = File(path)
+        if (!apkFile.exists()) {
+            _uiState.update {
+                it.copy(
+                    downloadedApkPath = null,
+                    updateDownloadProgressPct = 0,
+                    updateStageText = "Cached APK missing — tap Download to retry",
+                    updateErrorText = "Cached APK file was cleared. Tap Download & Install again."
+                )
+            }
+            return
+        }
+        if (!InAppUpdateManager.canInstallPackages(appContext)) {
+            _uiState.update {
+                it.copy(
+                    needsInstallPermission = true,
+                    updateStageText = "Allow 'Install unknown apps' permission for CyberGuard to finish updating",
+                    updateErrorText = null
+                )
+            }
+            return
+        }
+        val launched = InAppUpdateManager.launchApkInstaller(appContext, apkFile)
+        if (launched) {
+            InAppUpdateManager.clearUpdateNotification(appContext)
+            _uiState.update {
+                it.copy(
+                    needsInstallPermission = false,
+                    updateStageText = "Installer opened — Tap Install to complete update",
+                    updateErrorText = null
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    updateErrorText = "Could not open Android package installer."
+                )
+            }
+        }
+    }
+
+    fun openUnknownInstallSettings() {
+        runCatching {
+            appContext.startActivity(InAppUpdateManager.buildUnknownSourcesSettingsIntent(appContext))
+        }.onFailure {
+            _uiState.update {
+                it.copy(updateErrorText = "Open Settings -> Apps -> CyberGuard -> Install unknown apps.")
+            }
+        }
+    }
+
+    fun recheckInstallPermissionAndResume() {
+        val state = _uiState.value
+        if (state.showInAppUpdaterSheet &&
+            state.needsInstallPermission &&
+            !state.downloadedApkPath.isNullOrBlank() &&
+            InAppUpdateManager.canInstallPackages(appContext)
+        ) {
+            installDownloadedApk()
+        }
     }
 
     class Factory(private val context: Context) : ViewModelProvider.Factory {

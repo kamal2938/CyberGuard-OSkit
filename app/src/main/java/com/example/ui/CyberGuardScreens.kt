@@ -1,6 +1,9 @@
 package com.example.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.widget.Toast
 import kotlin.math.roundToInt
 import androidx.activity.compose.BackHandler
@@ -72,7 +75,6 @@ import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.TableChart
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Visibility
@@ -90,6 +92,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -125,6 +128,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.ScanLogEntity
@@ -187,6 +194,39 @@ fun CyberGuardRootScreen(
     val financeCustomCategories by viewModel.financeCustomCategories.collectAsStateWithLifecycle()
     var pendingFinanceReportText by remember { mutableStateOf("") }
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.onNotificationPermissionGranted()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.recheckInstallPermissionAndResume()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val fileMountLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -297,9 +337,10 @@ fun CyberGuardRootScreen(
     val homeWorkspace = uiState.firstEnabledWorkspaceOrNull() ?: LinuxWorkspace.WORKSTATION
 
     BackHandler(
-        enabled = uiState.showParentPinDialog || uiState.showParentDeployPopup || uiState.showParentControlModal || uiState.showMetricDetailWindow || uiState.showSmartFinanceModal || uiState.showVoiceChangerModal || uiState.showLiveHealthModal || uiState.showSuccessPopup || uiState.isBotSetupExpanded || uiState.activeWorkspace != homeWorkspace
+        enabled = uiState.showInAppUpdaterSheet || uiState.showParentPinDialog || uiState.showParentDeployPopup || uiState.showParentControlModal || uiState.showMetricDetailWindow || uiState.showSmartFinanceModal || uiState.showVoiceChangerModal || uiState.showLiveHealthModal || uiState.showSuccessPopup || uiState.isBotSetupExpanded || uiState.activeWorkspace != homeWorkspace
     ) {
         when {
+            uiState.showInAppUpdaterSheet -> viewModel.dismissInAppUpdater()
             uiState.showParentPinDialog -> viewModel.dismissParentPinDialog()
             uiState.showParentDeployPopup -> viewModel.dismissParentDeployPopup()
             uiState.showParentControlModal -> viewModel.closeParentControlModal()
@@ -634,7 +675,24 @@ fun CyberGuardRootScreen(
             )
         }
 
-
+        if (uiState.showInAppUpdaterSheet) {
+            InAppUpdaterDialog(
+                release = uiState.appReleaseConfig,
+                isDownloading = uiState.isDownloadingUpdate,
+                progressPct = uiState.updateDownloadProgressPct,
+                downloadedBytes = uiState.updateDownloadedBytes,
+                totalBytes = uiState.updateTotalBytes,
+                stageText = uiState.updateStageText,
+                errorText = uiState.updateErrorText,
+                hasDownloadedApk = !uiState.downloadedApkPath.isNullOrBlank(),
+                needsInstallPermission = uiState.needsInstallPermission,
+                onStartDownload = viewModel::startInAppApkDownload,
+                onCancelDownload = viewModel::cancelInAppApkDownload,
+                onInstallNow = viewModel::installDownloadedApk,
+                onOpenInstallPermissionSettings = viewModel::openUnknownInstallSettings,
+                onDismiss = viewModel::dismissInAppUpdater
+            )
+        }
     }
 }
 

@@ -325,6 +325,8 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  var lock = LockService.getScriptLock();
+  var lockAcquired = false;
   try {
     var body = JSON.parse(e.postData.contents || "{}");
     var action = body.action || "UPSERT";
@@ -339,6 +341,11 @@ function doPost(e) {
       });
     }
 
+    lockAcquired = lock.tryLock(10000);
+    if (!lockAcquired) {
+      return jsonOut({ status: "error", message: "Server busy, please retry." });
+    }
+
     if (action === "device_ping") {
       var devId = String(body.deviceId || "").trim();
       if (!devId) return jsonOut({ status: "error", message: "Missing deviceId" });
@@ -350,7 +357,7 @@ function doPost(e) {
       var devObj;
       if (rowIdx > 0) {
         var cur = dcSheet.getRange(rowIdx, 1, 1, 20).getDisplayValues()[0];
-        var updatedRow = [
+        var telemetryCols = [
           devId,
           String(cur[1] || body.brandModel || "Android Device"),
           String(body.brandModel || cur[2] || "Android Device"),
@@ -362,7 +369,11 @@ function doPost(e) {
           safeNumCell(body.healthScore, safeNumCell(cur[8], 100)),
           safeNumCell(body.ramUsagePct, safeNumCell(cur[9], 0)),
           safeNumCell(body.storageUsagePct, safeNumCell(cur[10], 0)),
-          safeNumCell(body.batteryPct, safeNumCell(cur[11], 0)),
+          safeNumCell(body.batteryPct, safeNumCell(cur[11], 0))
+        ];
+        // Update telemetry columns 1..12 only so concurrent parent policy changes in cols 13..20 are never overwritten
+        dcSheet.getRange(rowIdx, 1, 1, 12).setValues([telemetryCols]);
+        var fullRow = telemetryCols.concat([
           parseBoolCell(cur[12], true),
           parseBoolCell(cur[13], true),
           parseBoolCell(cur[14], true),
@@ -371,9 +382,8 @@ function doPost(e) {
           parseBoolCell(cur[17], false),
           parseBoolCell(cur[18], false),
           parseBoolCell(cur[19], false)
-        ];
-        dcSheet.getRange(rowIdx, 1, 1, 20).setValues([updatedRow]);
-        devObj = rowToDeviceObj(updatedRow);
+        ]);
+        devObj = rowToDeviceObj(fullRow);
       } else {
         var roleUpper = String(body.role || "CHILD").toUpperCase();
         var isParentRole = (roleUpper === "PARENT");
@@ -566,6 +576,10 @@ function doPost(e) {
       status: "error",
       message: String(err)
     });
+  } finally {
+    if (lockAcquired) {
+      try { lock.releaseLock(); } catch (ignoreErr) {}
+    }
   }
 }"""
 

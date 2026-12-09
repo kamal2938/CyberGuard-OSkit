@@ -168,7 +168,8 @@ data class ParentFetchResult(
 
 data class SimpleControlActionResult(
     val success: Boolean,
-    val message: String = ""
+    val message: String = "",
+    val unauthorized: Boolean = false
 )
 
 object RemoteDeviceControlClient {
@@ -198,6 +199,10 @@ object RemoteDeviceControlClient {
         val clean = url.trim()
         if (!clean.startsWith("https://", ignoreCase = true)) return false
         if (clean.length <= 12 || clean.any { it.isWhitespace() }) return false
+        val lower = clean.lowercase(Locale.US)
+        if (lower.contains("github.com/") && (lower.contains("/releases/tag/") || lower.contains("/tree/") || lower.contains("/blob/"))) {
+            return false
+        }
         val afterScheme = clean.substringAfter("://")
         val host = afterScheme.substringBefore('/')
         return host.contains('.') && host.length >= 4
@@ -445,7 +450,12 @@ object RemoteDeviceControlClient {
             if (json.optString("status").equals("ok", ignoreCase = true)) {
                 SimpleControlActionResult(true, "Updated controls for ${aliasName.ifBlank { targetDeviceId }}")
             } else {
-                SimpleControlActionResult(false, json.optString("message", "Update failed"))
+                val unauthorized = json.optString("code") == "UNAUTHORIZED"
+                SimpleControlActionResult(
+                    success = false,
+                    message = json.optString("message", "Update failed"),
+                    unauthorized = unauthorized
+                )
             }
         } catch (e: Exception) {
             SimpleControlActionResult(false, e.localizedMessage ?: "Update failed")
@@ -467,11 +477,19 @@ object RemoteDeviceControlClient {
                 put("targetDeviceId", targetDeviceId)
             }
             val raw = GoogleSheetDatabaseClient.executeAppsScriptPost(controlUrl.trim(), payload.toString())
+            if (GoogleSheetDatabaseClient.isHtmlLoginOrErrorResponse(raw)) {
+                return@withContext SimpleControlActionResult(false, "Apps Script must allow 'Anyone' access")
+            }
             val json = runCatching { JSONObject(raw) }.getOrNull()
             if (json?.optString("status").equals("ok", ignoreCase = true)) {
                 SimpleControlActionResult(true, "Removed device $targetDeviceId")
             } else {
-                SimpleControlActionResult(false, json?.optString("message") ?: "Delete failed")
+                val unauthorized = json?.optString("code") == "UNAUTHORIZED"
+                SimpleControlActionResult(
+                    success = false,
+                    message = json?.optString("message") ?: "Delete failed",
+                    unauthorized = unauthorized
+                )
             }
         } catch (e: Exception) {
             SimpleControlActionResult(false, e.localizedMessage ?: "Delete failed")
@@ -493,11 +511,27 @@ object RemoteDeviceControlClient {
                 put("appRelease", release.toJson())
             }
             val raw = GoogleSheetDatabaseClient.executeAppsScriptPost(controlUrl.trim(), payload.toString())
+            if (GoogleSheetDatabaseClient.isHtmlLoginOrErrorResponse(raw)) {
+                return@withContext SimpleControlActionResult(false, "Apps Script must allow 'Anyone' access")
+            }
             val json = runCatching { JSONObject(raw) }.getOrNull()
             if (json?.optString("status").equals("ok", ignoreCase = true)) {
-                SimpleControlActionResult(true, "Published v${release.latestVersionName} (Code ${release.latestVersionCode}) to all devices!")
+                val scopeLabel = if (release.updateScope.equals("SELECTED", ignoreCase = true)) {
+                    "${release.allowedDeviceIds.size} selected device(s)"
+                } else {
+                    "all devices"
+                }
+                SimpleControlActionResult(
+                    success = true,
+                    message = "Published v${release.latestVersionName} (Code ${release.latestVersionCode}) to $scopeLabel!"
+                )
             } else {
-                SimpleControlActionResult(false, json?.optString("message") ?: "Publish failed")
+                val unauthorized = json?.optString("code") == "UNAUTHORIZED"
+                SimpleControlActionResult(
+                    success = false,
+                    message = json?.optString("message") ?: "Publish failed",
+                    unauthorized = unauthorized
+                )
             }
         } catch (e: Exception) {
             SimpleControlActionResult(false, e.localizedMessage ?: "Publish failed")

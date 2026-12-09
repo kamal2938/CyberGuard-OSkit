@@ -144,6 +144,14 @@ class CyberGuardRepository(
         prefs.edit().putString(KEY_CACHED_RELEASE_JSON, release.toJson().toString()).apply()
     }
 
+    fun getLastNotifiedVersionCode(): Int {
+        return prefs.getInt(KEY_LAST_NOTIFIED_VERSION_CODE, 0)
+    }
+
+    fun saveLastNotifiedVersionCode(versionCode: Int) {
+        prefs.edit().putInt(KEY_LAST_NOTIFIED_VERSION_CODE, versionCode).apply()
+    }
+
     suspend fun insertScanLog(log: ScanLogEntity) {
         scanLogDao.insertLog(log)
     }
@@ -196,5 +204,6 @@ class CyberGuardRepository(
         private const val KEY_POLICY_SCHEMA_VER = "CG_POLICY_SCHEMA_VER"
         private const val CURRENT_POLICY_SCHEMA_VER = 2
         private const val KEY_CACHED_RELEASE_JSON = "CG_CACHED_RELEASE_JSON"
+        private const val KEY_LAST_NOTIFIED_VERSION_CODE = "CG_LAST_NOTIFIED_VERSION_CODE"
     }
 }

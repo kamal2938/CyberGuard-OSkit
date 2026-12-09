@@ -41,6 +41,7 @@ class ParentControlUnitTest {
     @Test
     fun `isValidDownloadUrl requires https and meaningful host length`() {
         assertTrue(RemoteDeviceControlClient.isValidDownloadUrl("https://github.com/user/repo/releases/download/v1.1/app.apk"))
+        assertFalse(RemoteDeviceControlClient.isValidDownloadUrl("https://github.com/user/repo/releases/tag/v1.1"))
         assertFalse(RemoteDeviceControlClient.isValidDownloadUrl("http://example.com/app.apk"))
         assertFalse(RemoteDeviceControlClient.isValidDownloadUrl("https://short"))
         assertFalse(RemoteDeviceControlClient.isValidDownloadUrl(""))
@@ -158,6 +159,7 @@ class ParentControlUnitTest {
         assertTrue(script.contains("allowed_update_devices"))
         assertTrue(script.contains("migrateLegacyChildRowsIfNeeded"))
         assertTrue(script.contains("device_ping"))
+        assertTrue(script.contains("LockService.getScriptLock()"))
     }
 
     @Test
@@ -206,5 +208,13 @@ class ParentControlUnitTest {
         assertEquals(92, record.healthScore)
         assertFalse(record.policy.smartFinanceEnabled)
         assertTrue(record.policy.botApiEnabled)
+    }
+
+    @Test
+    fun `InAppUpdateManager formats megabytes cleanly and exposes expected intent extras`() {
+        assertEquals("0.0 MB", com.example.domain.InAppUpdateManager.formatBytesMb(0L))
+        assertEquals("1.0 MB", com.example.domain.InAppUpdateManager.formatBytesMb(1024L * 1024L))
+        assertEquals("extra_open_in_app_updater", com.example.domain.InAppUpdateManager.EXTRA_OPEN_IN_APP_UPDATER)
+        assertEquals("extra_auto_start_download", com.example.domain.InAppUpdateManager.EXTRA_AUTO_START_DOWNLOAD)
     }
 }
