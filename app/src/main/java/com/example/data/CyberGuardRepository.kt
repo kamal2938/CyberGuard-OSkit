@@ -148,8 +148,15 @@ class CyberGuardRepository(
         return prefs.getInt(KEY_LAST_NOTIFIED_VERSION_CODE, 0)
     }
 
-    fun saveLastNotifiedVersionCode(versionCode: Int) {
-        prefs.edit().putInt(KEY_LAST_NOTIFIED_VERSION_CODE, versionCode).apply()
+    fun getLastNotifiedReleaseSignature(): String {
+        return prefs.getString(KEY_LAST_NOTIFIED_RELEASE_SIG, "")?.trim().orEmpty()
+    }
+
+    fun saveLastNotifiedRelease(versionCode: Int, apkUrl: String) {
+        prefs.edit()
+            .putInt(KEY_LAST_NOTIFIED_VERSION_CODE, versionCode)
+            .putString(KEY_LAST_NOTIFIED_RELEASE_SIG, "${versionCode}|${apkUrl.trim()}")
+            .apply()
     }
 
     suspend fun insertScanLog(log: ScanLogEntity) {
@@ -205,5 +212,6 @@ class CyberGuardRepository(
         private const val CURRENT_POLICY_SCHEMA_VER = 2
         private const val KEY_CACHED_RELEASE_JSON = "CG_CACHED_RELEASE_JSON"
         private const val KEY_LAST_NOTIFIED_VERSION_CODE = "CG_LAST_NOTIFIED_VERSION_CODE"
+        private const val KEY_LAST_NOTIFIED_RELEASE_SIG = "CG_LAST_NOTIFIED_RELEASE_SIG"
     }
 }

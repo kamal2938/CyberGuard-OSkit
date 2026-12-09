@@ -2669,9 +2669,18 @@ class CyberGuardViewModel(
             }
             if (hasUpdate) {
                 val alreadyNotifiedVer = repository.getLastNotifiedVersionCode()
-                if (res.appRelease.latestVersionCode > alreadyNotifiedVer && !_uiState.value.isDownloadingUpdate) {
-                    InAppUpdateManager.postUpdateAvailableNotification(appContext, res.appRelease)
-                    repository.saveLastNotifiedVersionCode(res.appRelease.latestVersionCode)
+                val alreadyNotifiedSig = repository.getLastNotifiedReleaseSignature()
+                val currentSig = "${res.appRelease.latestVersionCode}|${res.appRelease.apkDownloadUrl.trim()}"
+                val shouldNotify = (res.appRelease.latestVersionCode > alreadyNotifiedVer) ||
+                    (res.appRelease.latestVersionCode == alreadyNotifiedVer && alreadyNotifiedSig != currentSig)
+                if (shouldNotify && !_uiState.value.isDownloadingUpdate) {
+                    val posted = InAppUpdateManager.postUpdateAvailableNotification(appContext, res.appRelease)
+                    if (posted) {
+                        repository.saveLastNotifiedRelease(
+                            res.appRelease.latestVersionCode,
+                            res.appRelease.apkDownloadUrl
+                        )
+                    }
                 }
             } else {
                 InAppUpdateManager.clearUpdateNotification(appContext)
@@ -2892,8 +2901,10 @@ class CyberGuardViewModel(
                     )
                 }
                 if (hasUpdateForThisDevice) {
-                    InAppUpdateManager.postUpdateAvailableNotification(appContext, cfg)
-                    repository.saveLastNotifiedVersionCode(cfg.latestVersionCode)
+                    val posted = InAppUpdateManager.postUpdateAvailableNotification(appContext, cfg)
+                    if (posted) {
+                        repository.saveLastNotifiedRelease(cfg.latestVersionCode, cfg.apkDownloadUrl)
+                    }
                 }
             } else {
                 _uiState.update {
@@ -3029,8 +3040,13 @@ class CyberGuardViewModel(
     fun onNotificationPermissionGranted() {
         val state = _uiState.value
         if (state.isAppUpdateAvailable && !state.isDownloadingUpdate) {
-            InAppUpdateManager.postUpdateAvailableNotification(appContext, state.appReleaseConfig)
-            repository.saveLastNotifiedVersionCode(state.appReleaseConfig.latestVersionCode)
+            val posted = InAppUpdateManager.postUpdateAvailableNotification(appContext, state.appReleaseConfig)
+            if (posted) {
+                repository.saveLastNotifiedRelease(
+                    state.appReleaseConfig.latestVersionCode,
+                    state.appReleaseConfig.apkDownloadUrl
+                )
+            }
         }
     }
 
@@ -3095,6 +3111,7 @@ class CyberGuardViewModel(
         }
 
         updateDownloadJob = viewModelScope.launch {
+            var lastProgressNotifyMs = 0L
             InAppUpdateManager.updateDownloadProgressNotification(appContext, release, 0, 0L, 0L)
             val result = InAppUpdateManager.downloadApkDirect(
                 context = appContext,
@@ -3112,13 +3129,17 @@ class CyberGuardViewModel(
                             }
                         )
                     }
-                    InAppUpdateManager.updateDownloadProgressNotification(
-                        context = appContext,
-                        release = release,
-                        progressPct = pct,
-                        downloadedBytes = downloaded,
-                        totalBytes = total
-                    )
+                    val nowMs = System.currentTimeMillis()
+                    if (pct == 0 || pct >= 100 || (nowMs - lastProgressNotifyMs) >= 450L) {
+                        lastProgressNotifyMs = nowMs
+                        InAppUpdateManager.updateDownloadProgressNotification(
+                            context = appContext,
+                            release = release,
+                            progressPct = pct,
+                            downloadedBytes = downloaded,
+                            totalBytes = total
+                        )
+                    }
                 }
             )
 

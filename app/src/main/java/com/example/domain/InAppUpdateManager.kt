@@ -93,8 +93,8 @@ object InAppUpdateManager {
     }
 
     @SuppressLint("MissingPermission")
-    fun postUpdateAvailableNotification(context: Context, release: AppReleaseConfig) {
-        if (!canPostNotifications(context)) return
+    fun postUpdateAvailableNotification(context: Context, release: AppReleaseConfig): Boolean {
+        if (!canPostNotifications(context)) return false
         ensureNotificationChannel(context)
 
         val contentIntent = buildOpenUpdaterPendingIntent(context, autoStartDownload = true)
@@ -118,9 +118,10 @@ object InAppUpdateManager {
             )
             .build()
 
-        runCatching {
+        return runCatching {
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
-        }
+            true
+        }.getOrDefault(false)
     }
 
     @SuppressLint("MissingPermission")
@@ -244,8 +245,9 @@ object InAppUpdateManager {
                 val body = response.body ?: return@withContext Result.failure(
                     IllegalStateException("Server returned an empty APK response.")
                 )
-                val contentType = response.header("Content-Type").orEmpty().lowercase(Locale.US)
-                if (contentType.contains("text/html")) {
+                val headerContentType = response.header("Content-Type").orEmpty().lowercase(Locale.US)
+                val bodyContentType = body.contentType()?.toString().orEmpty().lowercase(Locale.US)
+                if (headerContentType.contains("text/html") || bodyContentType.contains("text/html")) {
                     return@withContext Result.failure(
                         IllegalStateException("URL returned an HTML page instead of an APK file. Use the direct .apk asset URL.")
                     )
