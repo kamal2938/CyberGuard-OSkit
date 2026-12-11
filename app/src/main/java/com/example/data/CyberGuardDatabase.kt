@@ -38,7 +38,13 @@ data class ScanLogEntity(
     val actionableFix: String = "System running optimally",
     val telegramStatus: String,
     val rawLogEntry: String,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val advisoryList: String = "NONE",
+    val appsAuditedCount: Int = 0,
+    val sideloadedAppsCount: Int = 0,
+    val openPortsCount: Int = 0,
+    val detectedAppsJson: String = "[]",
+    val moduleBreakdownJson: String = "[]"
 )
 
 @Entity(tableName = "finance_transactions")
@@ -121,7 +127,7 @@ interface FinanceDao {
         FinanceBudgetEntity::class,
         FinanceCustomCategoryEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class CyberGuardDatabase : RoomDatabase() {

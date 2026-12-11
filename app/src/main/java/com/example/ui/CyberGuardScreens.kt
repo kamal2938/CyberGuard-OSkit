@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -62,17 +63,17 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.Clear
+import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.TableChart
@@ -228,14 +229,6 @@ fun CyberGuardRootScreen(
         }
     }
 
-    val fileMountLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            viewModel.mountFileUris(uris)
-        }
-    }
-
     val createLogDocLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/plain")
     ) { uri ->
@@ -270,6 +263,36 @@ fun CyberGuardRootScreen(
     }
 
     val effectivePolicy = uiState.effectivePolicy
+
+    if (uiState.useModernUi) {
+        ModernCyberGuardRootScreen(
+            viewModel = viewModel,
+            uiState = uiState,
+            scanLogs = scanLogs,
+            financeTransactions = financeTransactions,
+            financeBudgets = financeBudgets,
+            financeCustomCategories = financeCustomCategories,
+            onDownloadScanLog = {
+                val datePart = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                runCatching {
+                    createLogDocLauncher.launch("cyberguard_scan_reports_$datePart.log")
+                }.onFailure {
+                    Toast.makeText(context, "Unable to open file picker", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDownloadFinanceReport = { filteredList, month, cat ->
+                pendingFinanceReportText = viewModel.buildFinanceReportText(filteredList, month, cat)
+                val datePart = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                runCatching {
+                    createFinanceReportDocLauncher.launch("smart_finance_report_$datePart.txt")
+                }.onFailure {
+                    Toast.makeText(context, "Unable to open file picker", Toast.LENGTH_SHORT).show()
+                }
+            },
+            modifier = modifier
+        )
+        return
+    }
 
     val financeOptionRowContent: @Composable () -> Unit = {
         if (effectivePolicy.smartFinanceEnabled) {
@@ -337,9 +360,11 @@ fun CyberGuardRootScreen(
     val homeWorkspace = uiState.firstEnabledWorkspaceOrNull() ?: LinuxWorkspace.WORKSTATION
 
     BackHandler(
-        enabled = uiState.showInAppUpdaterSheet || uiState.showParentPinDialog || uiState.showParentDeployPopup || uiState.showParentControlModal || uiState.showMetricDetailWindow || uiState.showSmartFinanceModal || uiState.showVoiceChangerModal || uiState.showLiveHealthModal || uiState.showSuccessPopup || uiState.isBotSetupExpanded || uiState.activeWorkspace != homeWorkspace
+        enabled = uiState.showCleanOptimizeDialog || uiState.selectedModuleForDetail != null || uiState.showInAppUpdaterSheet || uiState.showParentPinDialog || uiState.showParentDeployPopup || uiState.showParentControlModal || uiState.showMetricDetailWindow || uiState.showSmartFinanceModal || uiState.showVoiceChangerModal || uiState.showLiveHealthModal || uiState.showSuccessPopup || uiState.isBotSetupExpanded || uiState.activeWorkspace != homeWorkspace
     ) {
         when {
+            uiState.showCleanOptimizeDialog -> viewModel.dismissCleanOptimizeSheet()
+            uiState.selectedModuleForDetail != null -> viewModel.dismissModuleDetail()
             uiState.showInAppUpdaterSheet -> viewModel.dismissInAppUpdater()
             uiState.showParentPinDialog -> viewModel.dismissParentPinDialog()
             uiState.showParentDeployPopup -> viewModel.dismissParentDeployPopup()
@@ -378,6 +403,9 @@ fun CyberGuardRootScreen(
                         showBotBadge = effectivePolicy.botApiEnabled && effectivePolicy.telegramBotEnabled,
                         onHealthMonitorClick = {
                             viewModel.toggleLiveHealthModal(!uiState.showLiveHealthModal)
+                        },
+                        onSwitchToModern = {
+                            viewModel.setUseModernUi(true)
                         },
                         onBotBadgeClick = {
                             viewModel.openBotSetupForm()
@@ -535,6 +563,7 @@ fun CyberGuardRootScreen(
                     scanLogs = scanLogs,
                     onSelectMetric = viewModel::selectHealthMetric,
                     onRunFullScan = viewModel::runFullTerminalScan,
+                    onOpenCleanOptimize = viewModel::openCleanOptimizeSheet,
                     onDismiss = { viewModel.toggleLiveHealthModal(false) },
                     modifier = Modifier
                         .fillMaxSize()
@@ -556,15 +585,7 @@ fun CyberGuardRootScreen(
                             onRunScan = viewModel::runFullTerminalScan,
                             onCopyIp = viewModel::copyPublicIpToClipboard,
                             onOpenLiveHealth = { viewModel.openLiveHealthWithMetric(HealthMetricFocus.ALL) },
-                            onMountFilesClick = {
-                                runCatching {
-                                    fileMountLauncher.launch(arrayOf("*/*"))
-                                }.onFailure {
-                                    Toast.makeText(context, "Unable to open file picker", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            onMountDemoClick = viewModel::mountDemoSuspectSample,
-                            onClearMountedFiles = viewModel::clearMountedFiles,
+                            onOpenCleanOptimize = viewModel::openCleanOptimizeSheet,
                             onOpenModules = { viewModel.selectWorkspace(LinuxWorkspace.MODULES) },
                             onOpenReports = { viewModel.selectWorkspace(LinuxWorkspace.REPORTS) },
                             modifier = Modifier
@@ -581,6 +602,7 @@ fun CyberGuardRootScreen(
                             scanProgressText = uiState.scanProgressText,
                             onRunScan = viewModel::runFullTerminalScan,
                             onScanSingleModule = viewModel::scanSingleModule,
+                            onInspectModule = viewModel::openModuleDetail,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .widthIn(max = 920.dp)
@@ -693,6 +715,31 @@ fun CyberGuardRootScreen(
                 onDismiss = viewModel::dismissInAppUpdater
             )
         }
+
+        uiState.selectedModuleForDetail?.let { activeModule ->
+            ModuleDetailInspectionDialog(
+                module = activeModule,
+                detectedApps = uiState.latestDetectedApps,
+                fileHits = uiState.latestFileHits,
+                onRescanModule = viewModel::scanSingleModule,
+                onOpenCleanOptimize = viewModel::openCleanOptimizeSheet,
+                onDismiss = viewModel::dismissModuleDetail
+            )
+        }
+
+        if (uiState.showCleanOptimizeDialog) {
+            CleanOptimizeBottomDialog(
+                ramUsagePct = uiState.ramUsagePct,
+                diskUsagePct = uiState.diskUsagePct,
+                hardwareDetails = uiState.liveHardwareDetails,
+                junkSummary = uiState.junkCleanSummary,
+                isCleaning = uiState.isCleaningJunk,
+                cleaningProgressPct = uiState.cleaningProgressPct,
+                lastCleanResult = uiState.lastCleanResult,
+                onRunCleanup = { viewModel.runCacheAndRamCleanup(alsoClearMountedFiles = true) },
+                onDismiss = viewModel::dismissCleanOptimizeSheet
+            )
+        }
     }
 }
 
@@ -702,6 +749,7 @@ private fun LinuxSystemPolybar(
     isHealthOpen: Boolean,
     showBotBadge: Boolean,
     onHealthMonitorClick: () -> Unit,
+    onSwitchToModern: () -> Unit,
     onBotBadgeClick: () -> Unit,
     onSecretParentGesture: () -> Unit
 ) {
@@ -798,6 +846,38 @@ private fun LinuxSystemPolybar(
                             modifier = Modifier.size(17.dp)
                         )
                     }
+                }
+            }
+
+            // Compact 1-tap switch back to Modern View
+            Surface(
+                onClick = onSwitchToModern,
+                modifier = Modifier
+                    .heightIn(min = 34.dp)
+                    .testTag("header_switch_ui_button"),
+                shape = RoundedCornerShape(8.dp),
+                color = EmeraldBadgeBg,
+                border = BorderStroke(1.dp, PhosphorEmerald.copy(alpha = 0.65f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Palette,
+                        contentDescription = "Modern View",
+                        tint = PhosphorEmerald,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "Modern",
+                        color = PhosphorEmerald,
+                        fontSize = 10.sp,
+                        fontFamily = CleanUiFontFamily,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
+                    )
                 }
             }
 
@@ -1021,9 +1101,7 @@ private fun WorkstationTilingPane(
     onRunScan: () -> Unit,
     onCopyIp: () -> Unit,
     onOpenLiveHealth: () -> Unit,
-    onMountFilesClick: () -> Unit,
-    onMountDemoClick: () -> Unit,
-    onClearMountedFiles: () -> Unit,
+    onOpenCleanOptimize: () -> Unit,
     onOpenModules: () -> Unit,
     onOpenReports: () -> Unit,
     modifier: Modifier = Modifier
@@ -1162,94 +1240,6 @@ private fun WorkstationTilingPane(
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    onClick = onMountFilesClick,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 44.dp)
-                        .testTag("mount_files_button"),
-                    shape = RoundedCornerShape(8.dp),
-                    color = TerminalCardElevated,
-                    border = BorderStroke(1.dp, CyberCyan.copy(alpha = 0.45f))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.FolderOpen,
-                            contentDescription = null,
-                            tint = CyanLight,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Mount Files (${uiState.mountedFiles.size})",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontFamily = CleanUiFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1
-                        )
-                    }
-                }
-
-                Surface(
-                    onClick = onMountDemoClick,
-                    modifier = Modifier
-                        .heightIn(min = 44.dp)
-                        .testTag("mount_demo_sample_button"),
-                    shape = RoundedCornerShape(8.dp),
-                    color = TerminalCardElevated,
-                    border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.BugReport,
-                            contentDescription = "Test sample",
-                            tint = AmberWarning,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Text(
-                            text = "+Test APK",
-                            color = AmberWarning,
-                            fontSize = 12.sp,
-                            fontFamily = CleanUiFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1
-                        )
-                    }
-                }
-
-                if (uiState.mountedFiles.isNotEmpty()) {
-                    IconButton(
-                        onClick = onClearMountedFiles,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(RedButtonBg)
-                            .border(1.dp, RedButtonBorder, RoundedCornerShape(8.dp))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Clear,
-                            contentDescription = stringResource(R.string.cd_clear_mounted_files),
-                            tint = ThreatRed,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
-
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1288,6 +1278,13 @@ private fun WorkstationTilingPane(
             }
         }
 
+        // Compact 12-Module Security & Clean/RAM Optimizer Summary Card
+        SecuritySummaryBannerCard(
+            uiState = uiState,
+            onOpenReports = onOpenReports,
+            onOpenCleanOptimize = onOpenCleanOptimize
+        )
+
         // Compact 2-Line Hang & Phone Health Banner (keeps Live Console 100% visible below!)
         if (uiState.hangDiagnosisCard.isVisible) {
             CompactHangSummaryBanner(
@@ -1301,7 +1298,7 @@ private fun WorkstationTilingPane(
             lines = uiState.consoleLines,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(260.dp)
+                .height(235.dp)
         )
     }
 }
@@ -1723,7 +1720,7 @@ private fun LinuxMetricTile(
 }
 
 @Composable
-private fun WarpTerminalStreamPane(
+internal fun WarpTerminalStreamPane(
     lines: List<ConsoleEntry>,
     modifier: Modifier = Modifier
 ) {
@@ -1850,11 +1847,12 @@ private fun WarpTerminalStreamPane(
  * Full-screen, zero-clipping Linux btop-inspired Phone Health Monitor & Data Table view.
  */
 @Composable
-private fun LiveHealthMonitorFullScreen(
+internal fun LiveHealthMonitorFullScreen(
     uiState: CyberGuardUiState,
     scanLogs: List<ScanLogEntity>,
     onSelectMetric: (HealthMetricFocus) -> Unit,
     onRunFullScan: () -> Unit,
+    onOpenCleanOptimize: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -2054,6 +2052,63 @@ private fun LiveHealthMonitorFullScreen(
         RealTimeBgAppsAndFilesCard(
             snapshot = uiState.liveBgSnapshot
         )
+
+        // Quick Cache & RAM Cleanup Action Card inside Health Monitor
+        Surface(
+            onClick = onOpenCleanOptimize,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("health_modal_clean_ram_button"),
+            shape = RoundedCornerShape(10.dp),
+            color = EmeraldBadgeBg,
+            border = BorderStroke(1.dp, PhosphorEmerald.copy(alpha = 0.6f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CleaningServices,
+                        contentDescription = null,
+                        tint = PhosphorEmerald,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Clean Cache Junk & Boost RAM",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontFamily = CleanUiFontFamily,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = "Clear ${formatBytesReadable(uiState.junkCleanSummary.totalCleanableBytes)} cache/temp & Force Stop heavy background apps",
+                            color = EmeraldLight,
+                            fontSize = 10.sp,
+                            fontFamily = CleanUiFontFamily,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Text(
+                    text = "Optimize →",
+                    color = PhosphorEmerald,
+                    fontSize = 12.sp,
+                    fontFamily = CleanUiFontFamily,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+        }
 
         // 6. Full Hang Root-Cause Diagnosis & Actionable Fix Card
         if (uiState.hangDiagnosisCard.isVisible) {
@@ -2865,7 +2920,7 @@ private fun GraphLegendPill(
  * and active processes/files consuming that resource.
  */
 @Composable
-private fun HardwareMetricDetailWindowScreen(
+internal fun HardwareMetricDetailWindowScreen(
     uiState: CyberGuardUiState,
     onSelectMetric: (HealthMetricFocus) -> Unit,
     onCloseWindow: () -> Unit,
@@ -3376,6 +3431,7 @@ private fun HardwareDetailKeyValueRow(
 private fun RealTimeBgAppsAndFilesCard(
     snapshot: LiveBackgroundAuditSnapshot
 ) {
+    val context = LocalContext.current
     var activeFilter by rememberSaveable { mutableStateOf(BgMonitorFilter.ALL) }
 
     val filteredConsumers = when (activeFilter) {
@@ -3570,9 +3626,23 @@ private fun RealTimeBgAppsAndFilesCard(
                     else -> PhosphorEmerald
                 }
 
+                val isActionableApp = isApp &&
+                    consumer.packageOrPath.isNotBlank() &&
+                    consumer.packageOrPath != "system_server" &&
+                    !consumer.packageOrPath.startsWith("/")
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(
+                            if (isActionableApp) {
+                                Modifier.clickable {
+                                    openAppSettingsDetails(context, consumer.packageOrPath)
+                                }
+                            } else {
+                                Modifier
+                            }
+                        )
                         .border(0.5.dp, TerminalBorder.copy(alpha = 0.5f))
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -3811,6 +3881,7 @@ private fun ModulesMatrixPane(
     scanProgressText: String,
     onRunScan: () -> Unit,
     onScanSingleModule: (String) -> Unit,
+    onInspectModule: (AuditModuleItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -3837,7 +3908,7 @@ private fun ModulesMatrixPane(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Live Device Sync • Tap any module or Scan All 12",
+                    text = "Tap card to Scan • Tap Inspect for full evidence & removal",
                     color = CyanLight,
                     fontSize = 11.sp,
                     fontFamily = CleanUiFontFamily,
@@ -3946,7 +4017,7 @@ private fun ModulesMatrixPane(
                         .padding(12.dp)
                         .testTag("module_card_${item.id}"),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Box(
                         modifier = Modifier
@@ -4008,11 +4079,24 @@ private fun ModulesMatrixPane(
                             fontFamily = CleanUiFontFamily,
                             lineHeight = 17.sp
                         )
+                        if (item.remediationHint.isNotBlank() &&
+                            (item.status == ModuleAuditStatus.WARNING || item.status == ModuleAuditStatus.CRITICAL)
+                        ) {
+                            Text(
+                                text = "Action: ${item.remediationHint}",
+                                color = badgeColor,
+                                fontSize = 11.sp,
+                                fontFamily = CleanUiFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
 
                     Column(
                         horizontalAlignment = Alignment.End,
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Box(
                             modifier = Modifier
@@ -4029,13 +4113,35 @@ private fun ModulesMatrixPane(
                                 fontWeight = FontWeight.ExtraBold
                             )
                         }
-                        Text(
-                            text = "Tap to Scan",
-                            color = CyanLight,
-                            fontSize = 9.sp,
-                            fontFamily = CleanUiFontFamily,
-                            fontWeight = FontWeight.Medium
-                        )
+                        Surface(
+                            onClick = { onInspectModule(item) },
+                            modifier = Modifier
+                                .heightIn(min = 32.dp)
+                                .testTag("inspect_module_${item.id}"),
+                            shape = RoundedCornerShape(6.dp),
+                            color = CyanBadgeBg,
+                            border = BorderStroke(1.dp, CyberCyan.copy(alpha = 0.45f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Info,
+                                    contentDescription = "Inspect ${item.title}",
+                                    tint = CyanLight,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = "Details",
+                                    color = CyanLight,
+                                    fontSize = 10.sp,
+                                    fontFamily = CleanUiFontFamily,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -4044,7 +4150,7 @@ private fun ModulesMatrixPane(
 }
 
 @Composable
-private fun ForensicReportsPane(
+internal fun ForensicReportsPane(
     scanLogs: List<ScanLogEntity>,
     combinedLogText: String,
     onDownloadLogClick: () -> Unit,
@@ -4247,7 +4353,15 @@ private fun ForensicReportsPane(
                     .verticalScroll(rememberScrollState())
                     .testTag("log_file_content")
             ) {
-                ResponsiveHealthDataTable(scanLogs = scanLogs)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ResponsiveHealthDataTable(scanLogs = scanLogs)
+                    SavedHealthDataTable(
+                        scanLogs = scanLogs,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 180.dp, max = 380.dp)
+                    )
+                }
             }
         } else {
             LazyColumn(
@@ -4257,7 +4371,7 @@ private fun ForensicReportsPane(
                     .testTag("log_file_content"),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(scanLogs, key = { it.id }) { report ->
+                itemsIndexed(scanLogs, key = { _, item -> item.id }) { index, report ->
                     val isSafe = report.statusText.startsWith("SAFE", ignoreCase = true) ||
                         report.statusText.startsWith("CLEAN", ignoreCase = true)
                     val statusColor = if (isSafe) PhosphorEmerald else ThreatRed
@@ -4338,6 +4452,12 @@ private fun ForensicReportsPane(
                             color = SlateText,
                             fontSize = 12.sp,
                             fontFamily = CleanUiFontFamily
+                        )
+
+                        // Full 12-Module Security, Spyware/Malware & Actionable Removal Section
+                        ReportSecurityDetailsSection(
+                            report = report,
+                            isNewestReport = (index == 0)
                         )
 
                         // Block 1: Phone Health Score (0-100%)
@@ -4480,6 +4600,11 @@ private fun SavedHealthDataTable(
             TableHeaderCell("HANG CAUSE & DIAGNOSIS", 260.dp)
             TableHeaderCell("ACTIONABLE FIX", 260.dp)
             TableHeaderCell("SECURITY", 95.dp)
+            TableHeaderCell("APPS / FILES", 105.dp)
+            TableHeaderCell("SIDELOAD", 80.dp)
+            TableHeaderCell("OPEN PORTS", 88.dp)
+            TableHeaderCell("DNS STATUS", 180.dp)
+            TableHeaderCell("THREATS & ADVISORIES", 260.dp)
         }
 
         Spacer(
@@ -4543,6 +4668,36 @@ private fun SavedHealthDataTable(
                                 ThreatRed
                             },
                             weight = FontWeight.Bold
+                        )
+                        TableBodyCell("${row.appsAuditedCount}A / ${row.filesScanned}F", 105.dp, CyberCyan)
+                        TableBodyCell(
+                            text = "${row.sideloadedAppsCount}",
+                            width = 80.dp,
+                            color = if (row.sideloadedAppsCount > 0) AmberWarning else PhosphorEmerald,
+                            weight = FontWeight.Bold
+                        )
+                        TableBodyCell(
+                            text = "${row.openPortsCount} OPEN",
+                            width = 88.dp,
+                            color = if (row.openPortsCount > 0) ThreatRed else PhosphorEmerald,
+                            weight = FontWeight.Bold
+                        )
+                        TableBodyCell(
+                            text = row.dnsIntegrity,
+                            width = 180.dp,
+                            color = if (row.dnsIntegrity.contains("UNVERIFIED") || row.dnsIntegrity.contains("OFFLINE")) {
+                                AmberWarning
+                            } else {
+                                PhosphorEmerald
+                            }
+                        )
+                        TableBodyCell(
+                            text = listOfNotNull(
+                                row.threatList.takeIf { it.isNotBlank() && it != "NONE" },
+                                row.advisoryList.takeIf { it.isNotBlank() && it != "NONE" }?.let { "Adv: $it" }
+                            ).ifEmpty { listOf("NONE") }.joinToString(" | "),
+                            width = 260.dp,
+                            color = if (row.malwareHits > 0) ThreatRed else SlateText
                         )
                     }
                 }
@@ -4666,7 +4821,7 @@ private fun SetupTelegramBotRowCard(
 }
 
 @Composable
-private fun BotDaemonConfigPane(
+internal fun BotDaemonConfigPane(
     botToken: String,
     chatId: String,
     isBotConfigured: Boolean,

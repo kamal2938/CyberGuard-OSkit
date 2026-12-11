@@ -195,6 +195,14 @@ class CyberGuardRepository(
         financeDao.upsertCustomCategory(category)
     }
 
+    fun useModernUi(): Boolean {
+        return prefs.getBoolean(KEY_USE_MODERN_UI, true)
+    }
+
+    fun saveUseModernUi(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_USE_MODERN_UI, enabled).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "cyberguard_edr_prefs"
         private const val KEY_TG_TOKEN = "CG_TG_TOKEN"
@@ -213,5 +221,6 @@ class CyberGuardRepository(
         private const val KEY_CACHED_RELEASE_JSON = "CG_CACHED_RELEASE_JSON"
         private const val KEY_LAST_NOTIFIED_VERSION_CODE = "CG_LAST_NOTIFIED_VERSION_CODE"
         private const val KEY_LAST_NOTIFIED_RELEASE_SIG = "CG_LAST_NOTIFIED_RELEASE_SIG"
+        private const val KEY_USE_MODERN_UI = "CG_USE_MODERN_UI"
     }
 }

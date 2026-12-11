@@ -20,19 +20,25 @@ import com.example.data.ScanLogEntity
 import com.example.domain.AppReleaseConfig
 import com.example.domain.BatterySensorsAuditResult
 import com.example.domain.ChildFeaturePolicy
+import com.example.domain.CleanExecutionResult
 import com.example.domain.ControlledDeviceRecord
+import com.example.domain.DetectedAppThreat
 import com.example.domain.ForensicScanner
 import com.example.domain.GoogleSheetDatabaseClient
 import com.example.domain.InAppUpdateManager
+import com.example.domain.JunkCleanSummary
 import com.example.domain.LiveBackgroundAuditSnapshot
 import com.example.domain.LiveHardwareDetails
 import com.example.domain.LiveTelemetryPoint
+import com.example.domain.ModuleReportSnapshot
 import com.example.domain.MountedFileTarget
 import com.example.domain.PackageAuditResult
 import com.example.domain.RamThermalAuditResult
 import com.example.domain.RemoteDeviceControlClient
 import com.example.domain.StorageIoAuditResult
 import com.example.domain.UptimeLoadAuditResult
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -101,7 +107,9 @@ data class AuditModuleItem(
     val title: String,
     val detail: String,
     val category: ModuleCategory = ModuleCategory.SECURITY,
-    val status: ModuleAuditStatus = ModuleAuditStatus.STANDBY
+    val status: ModuleAuditStatus = ModuleAuditStatus.STANDBY,
+    val details: List<String> = emptyList(),
+    val remediationHint: String = ""
 )
 
 enum class HealthMetricFocus {
@@ -188,7 +196,7 @@ data class CyberGuardUiState(
     val statIp: String = "Scanning...",
     val isIpCopied: Boolean = false,
     val statIsp: String = "Local Network",
-    val statPorts: String = "7 CLOSED",
+    val statPorts: String = "${ForensicScanner.BACKDOOR_PORTS.size} CLOSED",
     val isScanning: Boolean = false,
     val scanProgressPct: Int = 0,
     val scanProgressText: String = "Ready — Unified 12-module Security + Health & Hang Scan",
@@ -207,6 +215,20 @@ data class CyberGuardUiState(
     val liveHardwareDetails: LiveHardwareDetails = LiveHardwareDetails(),
     val hangDiagnosisCard: HangDiagnosisCardState = HangDiagnosisCardState(),
     val auditModules: List<AuditModuleItem> = defaultAuditModules(),
+    val selectedModuleForDetail: AuditModuleItem? = null,
+    val latestDetectedApps: List<DetectedAppThreat> = emptyList(),
+    val latestFileHits: List<String> = emptyList(),
+    val latestAdvisories: List<String> = emptyList(),
+    val latestAppsAuditedCount: Int = 0,
+    val latestSideloadedCount: Int = 0,
+    val latestFilesScannedCount: Int = 0,
+    val latestDnsIntegrity: String = "Pending scan",
+    val showCleanOptimizeDialog: Boolean = false,
+    val isCleaningJunk: Boolean = false,
+    val cleaningProgressPct: Int = 0,
+    val junkCleanSummary: JunkCleanSummary = JunkCleanSummary(),
+    val lastCleanResult: CleanExecutionResult? = null,
+    val useModernUi: Boolean = true,
     val consoleLines: List<ConsoleEntry> = listOf(
         ConsoleEntry(
             timestamp = "00:00:00",
@@ -274,7 +296,7 @@ data class CyberGuardUiState(
                 id = "tcp_backdoors",
                 code = "MOD-05",
                 title = "05. Localhost TCP Backdoor Ports",
-                detail = "Probes 127.0.0.1 ports: 31337, 4444, 9050, 8080, 1337, 27042, 6667",
+                detail = "Probes 127.0.0.1 ports: 31337, 4444, 9050, 8080, 1337, 27042, 6667, 5555",
                 category = ModuleCategory.SECURITY
             ),
             AuditModuleItem(
@@ -376,6 +398,7 @@ class CyberGuardViewModel(
         val cachedPolicy = repository.getCachedChildPolicy()
         val cachedRelease = repository.getCachedAppRelease()
         val cachedUpdateAvailable = cachedRelease.isUpdateAvailableForDevice(BuildConfig.VERSION_CODE, devId)
+        val savedModernUi = repository.useModernUi()
 
         _uiState.update {
             it.copy(
@@ -386,7 +409,8 @@ class CyberGuardViewModel(
                 isServerPinConfigured = savedPinHint,
                 childFeaturePolicy = cachedPolicy,
                 appReleaseConfig = cachedRelease,
-                isAppUpdateAvailable = cachedUpdateAvailable
+                isAppUpdateAvailable = cachedUpdateAvailable,
+                useModernUi = savedModernUi
             )
         }
 
@@ -1046,17 +1070,32 @@ class CyberGuardViewModel(
     private fun updateModuleState(
         moduleId: String,
         status: ModuleAuditStatus,
-        detail: String
+        detail: String,
+        details: List<String> = emptyList(),
+        remediationHint: String = ""
     ) {
         _uiState.update { state ->
             val updated = state.auditModules.map { item ->
                 if (item.id == moduleId) {
-                    item.copy(status = status, detail = detail)
+                    item.copy(
+                        status = status,
+                        detail = detail,
+                        details = details,
+                        remediationHint = remediationHint
+                    )
                 } else {
                     item
                 }
             }
-            state.copy(auditModules = updated)
+            val refreshedSelected = if (state.selectedModuleForDetail?.id == moduleId) {
+                updated.firstOrNull { it.id == moduleId }
+            } else {
+                state.selectedModuleForDetail
+            }
+            state.copy(
+                auditModules = updated,
+                selectedModuleForDetail = refreshedSelected
+            )
         }
     }
 
@@ -1117,16 +1156,24 @@ class CyberGuardViewModel(
 
             val openSpecs = scanner.probeLocalBackdoorPorts()
             if (!_uiState.value.isScanning) {
+                val portCount = ForensicScanner.BACKDOOR_PORTS.size
                 _uiState.update {
-                    it.copy(statPorts = if (openSpecs.isEmpty()) "7 CLOSED" else "${openSpecs.size} OPEN!")
+                    it.copy(statPorts = if (openSpecs.isEmpty()) "$portCount CLOSED" else "${openSpecs.size} OPEN!")
                 }
                 if (openSpecs.isEmpty()) {
-                    updateModuleState("tcp_backdoors", ModuleAuditStatus.CLEAN, "All 7 RAT/backdoor ports closed on 127.0.0.1")
+                    updateModuleState(
+                        "tcp_backdoors",
+                        ModuleAuditStatus.CLEAN,
+                        "All $portCount RAT/backdoor ports closed on 127.0.0.1",
+                        details = ForensicScanner.BACKDOOR_PORTS.map { "Port ${it.port} (${it.name}): CLOSED" }
+                    )
                 } else {
                     updateModuleState(
                         "tcp_backdoors",
                         ModuleAuditStatus.CRITICAL,
-                        "OPEN: ${openSpecs.joinToString { "${it.port}/${it.name}" }}"
+                        "OPEN: ${openSpecs.joinToString { "${it.port}/${it.name}" }}",
+                        details = openSpecs.map { "OPEN LISTENER: ${it.port} (${it.name})" },
+                        remediationHint = "Disable USB/Wireless debugging or close active local proxy/tunnel services."
                     )
                 }
             }
@@ -1137,7 +1184,9 @@ class CyberGuardViewModel(
                 updateModuleState(
                     "doh_dns",
                     if (isDnsSecure) ModuleAuditStatus.CLEAN else ModuleAuditStatus.WARNING,
-                    dnsState
+                    dnsState,
+                    details = listOf("DNS Integrity Check: $dnsState"),
+                    remediationHint = if (isDnsSecure) "" else "Switch to Private DNS (dns.google or one.one.one.one) in Android Network Settings."
                 )
             }
 
@@ -1148,18 +1197,39 @@ class CyberGuardViewModel(
                 } else {
                     ""
                 }
-                if (pkgAudit.highRiskPackages.isNotEmpty()) {
-                    updateModuleState(
-                        "pkg_audit",
-                        ModuleAuditStatus.CRITICAL,
-                        "${pkgAudit.highRiskPackages.size} risky app(s) in ${pkgAudit.totalUserApps} audited$sampleAppsStr"
-                    )
-                } else {
-                    updateModuleState(
-                        "pkg_audit",
-                        ModuleAuditStatus.CLEAN,
-                        "${pkgAudit.totalUserApps} Apps (${pkgAudit.verifiedApkCount} APKs)$sampleAppsStr • 0 Spyware"
-                    )
+                val appDetails = buildList {
+                    add("Audited Apps: ${pkgAudit.totalUserApps} • Verified APKs: ${pkgAudit.verifiedApkCount} • Sideloaded: ${pkgAudit.sideloadedCount}")
+                    pkgAudit.detectedApps.forEach { d ->
+                        add("[${d.riskLevel}] ${d.appName} (${d.packageName}) — ${d.reason} [Source: ${d.installerLabel}]")
+                    }
+                }
+                when {
+                    pkgAudit.highRiskPackages.isNotEmpty() -> {
+                        updateModuleState(
+                            "pkg_audit",
+                            ModuleAuditStatus.CRITICAL,
+                            "${pkgAudit.highRiskPackages.size} risky app(s) in ${pkgAudit.totalUserApps} audited$sampleAppsStr",
+                            details = appDetails,
+                            remediationHint = "Inspect or uninstall flagged apps immediately from the security panel."
+                        )
+                    }
+                    pkgAudit.advisoryPackages.isNotEmpty() -> {
+                        updateModuleState(
+                            "pkg_audit",
+                            ModuleAuditStatus.WARNING,
+                            "${pkgAudit.advisoryPackages.size} sensitive permission advisory in ${pkgAudit.totalUserApps} apps$sampleAppsStr",
+                            details = appDetails,
+                            remediationHint = "Review SMS, Call Log & Microphone permissions for listed apps."
+                        )
+                    }
+                    else -> {
+                        updateModuleState(
+                            "pkg_audit",
+                            ModuleAuditStatus.CLEAN,
+                            "${pkgAudit.totalUserApps} Apps (${pkgAudit.verifiedApkCount} APKs)$sampleAppsStr • 0 Spyware",
+                            details = appDetails
+                        )
+                    }
                 }
             }
 
@@ -1168,20 +1238,29 @@ class CyberGuardViewModel(
                 includeSystemAutoScan = true
             )
             if (!_uiState.value.isScanning) {
+                val fileDetailsList = buildList {
+                    add("Scanned: ${fileScan.scannedCount} total (${fileScan.userMountedCount} mounted + ${fileScan.autoDeviceFilesCount} device) • ${fileScan.sha256VerifiedCount} SHA-256")
+                    fileScan.hits.forEach { add("THREAT: $it") }
+                    fileScan.scannedFileDetails.forEach { add(it) }
+                }
                 if (fileScan.hits.isNotEmpty()) {
                     updateModuleState(
                         "file_heuristics",
                         ModuleAuditStatus.CRITICAL,
-                        "${fileScan.hits.size} threat(s) in ${fileScan.scannedCount} device files/APKs!"
+                        "${fileScan.hits.size} threat(s) in ${fileScan.scannedCount} device files/APKs!",
+                        details = fileDetailsList,
+                        remediationHint = "Remove infected or double-extension files from Downloads/mounted staging."
                     )
                 } else {
                     updateModuleState(
                         "file_heuristics",
                         ModuleAuditStatus.CLEAN,
-                        "${fileScan.scannedCount} Device APKs/Files (${fileScan.sha256VerifiedCount} SHA-256) • 0 Viruses"
+                        "${fileScan.scannedCount} Device APKs/Files (${fileScan.sha256VerifiedCount} SHA-256) • 0 Viruses",
+                        details = fileDetailsList
                     )
                 }
             }
+            refreshJunkInspectionInternal()
         }
     }
 
@@ -1197,28 +1276,61 @@ class CyberGuardViewModel(
             when (moduleId) {
                 "kernel_root" -> {
                     val rootAudit = withContext(Dispatchers.IO) { scanner.auditKernelAndRootState() }
+                    val rootDetails = if (rootAudit.isRootDetected) {
+                        rootAudit.rootIndicators.map { "INDICATOR: $it" }
+                    } else {
+                        listOf(
+                            "Device: ${rootAudit.deviceModel} (${rootAudit.abi})",
+                            "OS & Kernel: ${rootAudit.osVersion} • ${rootAudit.kernelRelease}",
+                            "Security Patch: ${rootAudit.securityPatch} • Checked ${ForensicScanner.SU_BINARY_PATHS.size} paths & ${ForensicScanner.ROOT_MANAGER_PACKAGES.size} root managers"
+                        )
+                    }
                     updateModuleState(
                         "kernel_root",
                         if (rootAudit.isRootDetected) ModuleAuditStatus.CRITICAL else ModuleAuditStatus.CLEAN,
-                        rootAudit.summary
+                        rootAudit.summary,
+                        details = rootDetails,
+                        remediationHint = if (rootAudit.isRootDetected) "Unroot device or restore official signed firmware." else ""
                     )
                     printConsole("MOD-01", rootAudit.summary, if (rootAudit.isRootDetected) ConsoleLevel.CRITICAL else ConsoleLevel.SUCCESS)
                 }
                 "adb_sec" -> {
                     val secAudit = withContext(Dispatchers.IO) { scanner.auditDeviceSecuritySettings() }
+                    val secDetails = buildList {
+                        add("USB Debugging (ADB): ${if (secAudit.adbEnabled) "ENABLED" else "DISABLED"}")
+                        add("Wireless ADB: ${if (secAudit.wifiAdbEnabled) "ENABLED" else "DISABLED"}")
+                        add("Developer Options: ${if (secAudit.devOptionsEnabled) "ON" else "OFF"}")
+                        add("Active Accessibility Services: ${secAudit.accessibilityServicesCount}")
+                        secAudit.warnings.forEach { add("WARNING: $it") }
+                    }
                     updateModuleState(
                         "adb_sec",
                         if (secAudit.warnings.isNotEmpty()) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
-                        secAudit.summary
+                        secAudit.summary,
+                        details = secDetails,
+                        remediationHint = if (secAudit.adbEnabled || secAudit.wifiAdbEnabled) "Turn off USB/Wireless Debugging in Developer Options." else ""
                     )
                     printConsole("MOD-02", secAudit.summary, if (secAudit.warnings.isNotEmpty()) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS)
                 }
                 "hw_telemetry" -> {
-                    withContext(Dispatchers.Default) { sampleLiveTelemetryOnce() }
+                    withContext(Dispatchers.Default) { sampleLiveTelemetryOnce(forceHeavyRefresh = true) }
                     val hw = _uiState.value.liveHardwareDetails
+                    val ramThermal = withContext(Dispatchers.IO) { scanner.auditRamAndThermal() }
                     val summary = "RAM ${hw.usedRamMb}/${hw.totalRamMb}MB (${hw.ramUsagePct}%) • CPU ${hw.cpuCores} Cores (${hw.cpuAbi}) • Bat ${hw.batteryPct}% (${String.format(Locale.US, "%.1f°C", hw.tempC)})"
-                    updateModuleState("hw_telemetry", ModuleAuditStatus.CLEAN, summary)
-                    printConsole("MOD-03", summary, ConsoleLevel.SUCCESS)
+                    val isWarn = ramThermal.isThermalThrottling || ramThermal.isHighRamPressure
+                    val hwDetails = listOf(
+                        "RAM Used: ${hw.usedRamMb}MB / ${hw.totalRamMb}MB (Free ${hw.availRamMb}MB • LowMem: ${hw.isLowMemory})",
+                        "CPU: ${hw.cpuCores} Cores • ABI: ${hw.cpuAbi} • Live Load: ${hw.cpuLoadPct}%",
+                        "Battery: ${hw.batteryPct}% (${hw.powerSource}) • Temp: ${String.format(Locale.US, "%.1f°C", hw.tempC)} • ${hw.voltageMv}mV"
+                    )
+                    updateModuleState(
+                        "hw_telemetry",
+                        if (isWarn) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
+                        summary,
+                        details = hwDetails,
+                        remediationHint = if (isWarn) "Use Clean & Optimize to trim cache and inspect heavy background apps." else ""
+                    )
+                    printConsole("MOD-03", summary, if (isWarn) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS)
                 }
                 "net_tunnel" -> {
                     val net = scanner.auditNetworkAndIp()
@@ -1233,21 +1345,43 @@ class CyberGuardViewModel(
                     updateModuleState(
                         "net_tunnel",
                         if (net.isVpnActive) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
-                        detail
+                        detail,
+                        details = listOf(
+                            "Public IP: ${net.ipAddr}",
+                            "ISP & Region: ${net.ispName} (${net.country})",
+                            "Active Interfaces: $ifaceInfo",
+                            "Tunnel Status: ${net.vpnFlag}"
+                        ),
+                        remediationHint = if (net.isVpnActive) "Verify you intentionally enabled a trusted VPN or proxy." else ""
                     )
                     printConsole("MOD-04", detail, if (net.isVpnActive) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS)
                 }
                 "tcp_backdoors" -> {
                     val openSpecs = scanner.probeLocalBackdoorPorts()
+                    val portCount = ForensicScanner.BACKDOOR_PORTS.size
                     _uiState.update {
-                        it.copy(statPorts = if (openSpecs.isEmpty()) "7 CLOSED" else "${openSpecs.size} OPEN!")
+                        it.copy(statPorts = if (openSpecs.isEmpty()) "$portCount CLOSED" else "${openSpecs.size} OPEN!")
                     }
                     if (openSpecs.isEmpty()) {
-                        updateModuleState("tcp_backdoors", ModuleAuditStatus.CLEAN, "All 7 RAT/backdoor ports closed on 127.0.0.1")
-                        printConsole("MOD-05", "All 7 RAT/backdoor ports closed on 127.0.0.1", ConsoleLevel.SUCCESS)
+                        updateModuleState(
+                            "tcp_backdoors",
+                            ModuleAuditStatus.CLEAN,
+                            "All $portCount RAT/backdoor ports closed on 127.0.0.1",
+                            details = ForensicScanner.BACKDOOR_PORTS.map { "127.0.0.1:${it.port} (${it.name}) — CLOSED" }
+                        )
+                        printConsole("MOD-05", "All $portCount RAT/backdoor ports closed on 127.0.0.1", ConsoleLevel.SUCCESS)
                     } else {
                         val openStr = openSpecs.joinToString { "${it.port}/${it.name}" }
-                        updateModuleState("tcp_backdoors", ModuleAuditStatus.CRITICAL, "OPEN: $openStr")
+                        updateModuleState(
+                            "tcp_backdoors",
+                            ModuleAuditStatus.CRITICAL,
+                            "OPEN: $openStr",
+                            details = ForensicScanner.BACKDOOR_PORTS.map { spec ->
+                                val isOpen = openSpecs.any { it.port == spec.port }
+                                "127.0.0.1:${spec.port} (${spec.name}) — ${if (isOpen) "OPEN LISTENER!" else "CLOSED"}"
+                            },
+                            remediationHint = "Close the app/service listening on open debug or proxy ports immediately."
+                        )
                         printConsole("MOD-05", "OPEN BACKDOOR PORTS: $openStr", ConsoleLevel.CRITICAL)
                     }
                 }
@@ -1257,7 +1391,9 @@ class CyberGuardViewModel(
                     updateModuleState(
                         "doh_dns",
                         if (isDnsSecure) ModuleAuditStatus.CLEAN else ModuleAuditStatus.WARNING,
-                        dnsState
+                        dnsState,
+                        details = listOf("Resolver Status: $dnsState"),
+                        remediationHint = if (isDnsSecure) "" else "Enable Private DNS (DoT/DoH) in Android Network settings."
                     )
                     printConsole("MOD-06", "DNS Integrity: $dnsState", if (isDnsSecure) ConsoleLevel.SUCCESS else ConsoleLevel.WARNING)
                 }
@@ -1268,14 +1404,47 @@ class CyberGuardViewModel(
                     } else {
                         ""
                     }
-                    if (pkgAudit.highRiskPackages.isNotEmpty()) {
-                        val msg = "${pkgAudit.highRiskPackages.size} risky app(s) in ${pkgAudit.totalUserApps} audited$sampleAppsStr"
-                        updateModuleState("pkg_audit", ModuleAuditStatus.CRITICAL, msg)
-                        printConsole("MOD-07", msg, ConsoleLevel.CRITICAL)
-                    } else {
-                        val msg = "${pkgAudit.totalUserApps} Apps (${pkgAudit.verifiedApkCount} APKs)$sampleAppsStr • 0 Spyware"
-                        updateModuleState("pkg_audit", ModuleAuditStatus.CLEAN, msg)
-                        printConsole("MOD-07", msg, ConsoleLevel.SUCCESS)
+                    val appDetails = buildList {
+                        add("Audited Apps: ${pkgAudit.totalUserApps} • Verified APKs: ${pkgAudit.verifiedApkCount} • Sideloaded: ${pkgAudit.sideloadedCount}")
+                        pkgAudit.detectedApps.forEach { d ->
+                            add("[${d.riskLevel}] ${d.appName} (${d.packageName}) — ${d.reason} [Source: ${d.installerLabel}]")
+                        }
+                    }
+                    _uiState.update {
+                        it.copy(
+                            latestDetectedApps = pkgAudit.detectedApps,
+                            latestAppsAuditedCount = pkgAudit.totalUserApps,
+                            latestSideloadedCount = pkgAudit.sideloadedCount
+                        )
+                    }
+                    when {
+                        pkgAudit.highRiskPackages.isNotEmpty() -> {
+                            val msg = "${pkgAudit.highRiskPackages.size} risky app(s) in ${pkgAudit.totalUserApps} audited$sampleAppsStr"
+                            updateModuleState(
+                                "pkg_audit",
+                                ModuleAuditStatus.CRITICAL,
+                                msg,
+                                details = appDetails,
+                                remediationHint = "Review and uninstall high-risk apps from Reports or Modules."
+                            )
+                            printConsole("MOD-07", msg, ConsoleLevel.CRITICAL)
+                        }
+                        pkgAudit.advisoryPackages.isNotEmpty() -> {
+                            val msg = "${pkgAudit.advisoryPackages.size} permission advisory in ${pkgAudit.totalUserApps} apps$sampleAppsStr"
+                            updateModuleState(
+                                "pkg_audit",
+                                ModuleAuditStatus.WARNING,
+                                msg,
+                                details = appDetails,
+                                remediationHint = "Check sensitive SMS/Call/Mic permissions for listed apps."
+                            )
+                            printConsole("MOD-07", msg, ConsoleLevel.WARNING)
+                        }
+                        else -> {
+                            val msg = "${pkgAudit.totalUserApps} Apps (${pkgAudit.verifiedApkCount} APKs)$sampleAppsStr • 0 Spyware"
+                            updateModuleState("pkg_audit", ModuleAuditStatus.CLEAN, msg, details = appDetails)
+                            printConsole("MOD-07", msg, ConsoleLevel.SUCCESS)
+                        }
                     }
                 }
                 "file_heuristics" -> {
@@ -1283,33 +1452,64 @@ class CyberGuardViewModel(
                         files = _uiState.value.mountedFiles,
                         includeSystemAutoScan = true
                     )
+                    val fileDetailsList = buildList {
+                        add("Scanned: ${fileScan.scannedCount} files/APKs • SHA-256 Verified: ${fileScan.sha256VerifiedCount}")
+                        fileScan.hits.forEach { add("THREAT: $it") }
+                        fileScan.scannedFileDetails.forEach { add(it) }
+                    }
+                    _uiState.update {
+                        it.copy(
+                            latestFileHits = fileScan.hits,
+                            latestFilesScannedCount = fileScan.scannedCount
+                        )
+                    }
                     if (fileScan.hits.isNotEmpty()) {
                         val msg = "${fileScan.hits.size} virus/malware hit(s) in ${fileScan.scannedCount} files!"
-                        updateModuleState("file_heuristics", ModuleAuditStatus.CRITICAL, msg)
+                        updateModuleState(
+                            "file_heuristics",
+                            ModuleAuditStatus.CRITICAL,
+                            msg,
+                            details = fileDetailsList,
+                            remediationHint = "Delete flagged APK/payload files or clear mounted staging."
+                        )
                         printConsole("MOD-08", msg, ConsoleLevel.CRITICAL)
                     } else {
                         val msg = "${fileScan.scannedCount} Device APKs/Files (${fileScan.sha256VerifiedCount} SHA-256) • 0 Viruses"
-                        updateModuleState("file_heuristics", ModuleAuditStatus.CLEAN, msg)
+                        updateModuleState("file_heuristics", ModuleAuditStatus.CLEAN, msg, details = fileDetailsList)
                         printConsole("MOD-08", msg, ConsoleLevel.SUCCESS)
                     }
                 }
                 "storage_io" -> {
                     val storageIo = scanner.auditStorageAndIo()
+                    val isWarn = storageIo.isStorageCritical || storageIo.isIoSlow
                     updateModuleState(
                         "storage_io",
-                        if (storageIo.isStorageCritical || storageIo.isIoSlow) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
-                        storageIo.summary
+                        if (isWarn) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
+                        storageIo.summary,
+                        details = listOf(
+                            String.format(Locale.US, "Total: %.1f GB • Used: %.1f GB (%d%%)", storageIo.totalGb, storageIo.usedGb, storageIo.usagePct),
+                            String.format(Locale.US, "Free Space: %.1f GB", storageIo.freeGb),
+                            String.format(Locale.US, "64KB Flash Write-Read Latency: %.2f ms", storageIo.ioWriteLatencyMs)
+                        ),
+                        remediationHint = if (isWarn) "Free at least 3-5 GB storage and clear app cache." else ""
                     )
-                    printConsole("MOD-09", storageIo.summary, if (storageIo.isStorageCritical || storageIo.isIoSlow) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS)
+                    printConsole("MOD-09", storageIo.summary, if (isWarn) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS)
                 }
                 "ram_thermal" -> {
                     val ramThermal = withContext(Dispatchers.IO) { scanner.auditRamAndThermal() }
+                    val isWarn = ramThermal.isThermalThrottling || ramThermal.isHighRamPressure
                     updateModuleState(
                         "ram_thermal",
-                        if (ramThermal.isThermalThrottling || ramThermal.isHighRamPressure) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
-                        ramThermal.summary
+                        if (isWarn) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
+                        ramThermal.summary,
+                        details = listOf(
+                            "RAM Used: ${ramThermal.ramUsagePct}% (Free: ${ramThermal.availMb} MB, LowMem Threshold: ${ramThermal.thresholdMb} MB)",
+                            String.format(Locale.US, "Battery / Thermal Temp: %.1f°C", ramThermal.batteryTempC),
+                            "Thermal Throttling: ${if (ramThermal.isThermalThrottling) "YES" else "NO"} • High RAM Pressure: ${if (ramThermal.isHighRamPressure) "YES" else "NO"}"
+                        ),
+                        remediationHint = if (isWarn) "Run Clean & Optimize and force-stop heavy background apps." else ""
                     )
-                    printConsole("MOD-10", ramThermal.summary, if (ramThermal.isThermalThrottling || ramThermal.isHighRamPressure) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS)
+                    printConsole("MOD-10", ramThermal.summary, if (isWarn) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS)
                 }
                 "uptime_load" -> {
                     val uptimeLoad = scanner.auditUptimeAndLoad()
@@ -1317,26 +1517,43 @@ class CyberGuardViewModel(
                         scanner.collectLiveBackgroundConsumers(
                             mountedFiles = _uiState.value.mountedFiles,
                             currentRamPct = _uiState.value.ramUsagePct,
-                            currentCpuPct = _uiState.value.cpuLoadPct
+                            currentCpuPct = _uiState.value.cpuLoadPct,
+                            forceRefresh = true
                         )
                     }
                     val topAppSummary = bgSnap.topAppConsumer?.let {
                         "Top: ${it.name} (${it.cpuPercent}% CPU, ${it.ramMb.toInt()}MB)"
                     } ?: "${bgSnap.totalRunningApps} Apps"
                     val msg = "Uptime ${uptimeLoad.uptimeFormatted} • Jitter ${String.format(Locale.US, "%.2fms", uptimeLoad.cpuJitterMs)} • ${bgSnap.totalRunningApps} Apps & ${bgSnap.openFdCount} FDs • $topAppSummary"
+                    val isWarn = uptimeLoad.needsReboot || uptimeLoad.highCpuJitter
+                    val bgDetails = buildList {
+                        add("System Uptime: ${uptimeLoad.uptimeFormatted} • Reboot Recommended: ${if (uptimeLoad.needsReboot) "YES (>72h)" else "NO"}")
+                        add(String.format(Locale.US, "Scheduler Jitter: %.2f ms • Open File Descriptors: %d", uptimeLoad.cpuJitterMs, bgSnap.openFdCount))
+                        bgSnap.consumers.take(5).forEach { c ->
+                            add("${c.name} [${c.stateLabel}] — ${c.cpuPercent}% CPU, ${c.ramMb.toInt()}MB RAM")
+                        }
+                    }
                     updateModuleState(
                         "uptime_load",
-                        if (uptimeLoad.needsReboot || uptimeLoad.highCpuJitter) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
-                        msg
+                        if (isWarn) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
+                        msg,
+                        details = bgDetails,
+                        remediationHint = if (uptimeLoad.needsReboot) "Reboot phone to clear fragmented kernel memory." else ""
                     )
-                    printConsole("MOD-11", msg, if (uptimeLoad.needsReboot || uptimeLoad.highCpuJitter) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS)
+                    printConsole("MOD-11", msg, if (isWarn) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS)
                 }
                 "battery_sensors" -> {
                     val batSensors = withContext(Dispatchers.IO) { scanner.auditBatteryAndSensors() }
                     updateModuleState(
                         "battery_sensors",
                         if (batSensors.isBatteryDegraded) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
-                        batSensors.summary
+                        batSensors.summary,
+                        details = listOf(
+                            "Battery Health: ${batSensors.healthLabel} (${batSensors.technology})",
+                            String.format(Locale.US, "Voltage: %dmV • Temperature: %.1f°C", batSensors.voltageMv, batSensors.tempC),
+                            "Hardware Sensors Active: ${batSensors.totalSensorsCount}"
+                        ),
+                        remediationHint = if (batSensors.isBatteryDegraded) "Avoid fast-charging while hot and check battery condition." else ""
                     )
                     printConsole("MOD-12", batSensors.summary, if (batSensors.isBatteryDegraded) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS)
                 }
@@ -1383,31 +1600,59 @@ class CyberGuardViewModel(
                 printConsole("INIT", "Starting Unified 12-Stage Scan [$scanId]", ConsoleLevel.INFO)
 
             // 1. Kernel & Root Check (MOD-01)
-            updateModuleState("kernel_root", ModuleAuditStatus.SCANNING, "Checking su binaries, kernel & ROM patch...")
+            updateModuleState("kernel_root", ModuleAuditStatus.SCANNING, "Checking su binaries, root managers & ROM patch...")
             setProgress(8, "[1/12] Checking Kernel, SELinux & Root paths...")
             delay(120)
             val rootAudit = scanner.auditKernelAndRootState()
             if (rootAudit.isRootDetected) {
                 threats.addAll(rootAudit.rootIndicators)
                 printConsole("ROOT", "Root indicator found: ${rootAudit.rootIndicators.joinToString()}", ConsoleLevel.CRITICAL)
-                updateModuleState("kernel_root", ModuleAuditStatus.CRITICAL, rootAudit.summary)
+                updateModuleState(
+                    "kernel_root",
+                    ModuleAuditStatus.CRITICAL,
+                    rootAudit.summary,
+                    details = rootAudit.rootIndicators.map { "ROOT INDICATOR: $it" },
+                    remediationHint = "Restore official signed firmware or remove root manager packages."
+                )
             } else {
                 printConsole("KERNEL", rootAudit.summary, ConsoleLevel.SUCCESS)
-                updateModuleState("kernel_root", ModuleAuditStatus.CLEAN, rootAudit.summary)
+                updateModuleState(
+                    "kernel_root",
+                    ModuleAuditStatus.CLEAN,
+                    rootAudit.summary,
+                    details = listOf(
+                        "Device: ${rootAudit.deviceModel} (${rootAudit.abi})",
+                        "OS & Kernel: ${rootAudit.osVersion} • ${rootAudit.kernelRelease}",
+                        "Security Patch: ${rootAudit.securityPatch} • 0 Root Artifacts"
+                    )
+                )
             }
 
             // 2. USB Debugging Check (MOD-02)
-            updateModuleState("adb_sec", ModuleAuditStatus.SCANNING, "Checking USB ADB & Developer settings...")
+            updateModuleState("adb_sec", ModuleAuditStatus.SCANNING, "Checking USB/Wi-Fi ADB & Developer settings...")
             setProgress(16, "[2/12] Auditing USB Debugging & ADB security...")
             delay(120)
             val secAudit = scanner.auditDeviceSecuritySettings()
+            val secDetails = buildList {
+                add("USB Debugging (ADB): ${if (secAudit.adbEnabled) "ENABLED" else "DISABLED"}")
+                add("Wireless ADB: ${if (secAudit.wifiAdbEnabled) "ENABLED" else "DISABLED"}")
+                add("Developer Options: ${if (secAudit.devOptionsEnabled) "ON" else "OFF"}")
+                add("Active Accessibility Services: ${secAudit.accessibilityServicesCount}")
+                secAudit.warnings.forEach { add("WARNING: $it") }
+            }
             if (secAudit.warnings.isNotEmpty()) {
                 advisories.addAll(secAudit.warnings)
                 printConsole("ADB", "Developer Advisory: ${secAudit.summary}", ConsoleLevel.WARNING)
-                updateModuleState("adb_sec", ModuleAuditStatus.WARNING, secAudit.summary)
+                updateModuleState(
+                    "adb_sec",
+                    ModuleAuditStatus.WARNING,
+                    secAudit.summary,
+                    details = secDetails,
+                    remediationHint = "Turn off USB/Wireless Debugging when not developing and audit Accessibility apps."
+                )
             } else {
                 printConsole("ADB", secAudit.summary, ConsoleLevel.SUCCESS)
-                updateModuleState("adb_sec", ModuleAuditStatus.CLEAN, secAudit.summary)
+                updateModuleState("adb_sec", ModuleAuditStatus.CLEAN, secAudit.summary, details = secDetails)
             }
 
             // 3. Hardware & Battery (MOD-03)
@@ -1415,12 +1660,23 @@ class CyberGuardViewModel(
             setProgress(25, "[3/12] Auditing RAM, CPU & Battery telemetry...")
             delay(120)
             val hw = scanner.auditHardwareAndBattery()
+            val hwWarn = hw.ramUsagePct >= 85 || hw.batteryTempC >= 40.0f
             printConsole(
                 "HW",
                 "RAM ${hw.ramInfo} (Free ${hw.availableRamInfo}) • ${hw.cpuCores} Cores • Bat ${hw.batteryInfo}",
-                ConsoleLevel.SUCCESS
+                if (hwWarn) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS
             )
-            updateModuleState("hw_telemetry", ModuleAuditStatus.CLEAN, hw.summary)
+            updateModuleState(
+                "hw_telemetry",
+                if (hwWarn) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
+                hw.summary,
+                details = listOf(
+                    "RAM: ${hw.ramUsagePct}% used (${hw.availableRamInfo} free of ${hw.ramInfo})",
+                    "CPU Cores: ${hw.cpuCores}",
+                    "Battery: ${hw.batteryInfo} • Temp: ${hw.batteryTempFormatted}"
+                ),
+                remediationHint = if (hwWarn) "Cool device down or use Clean & Optimize to relieve memory load." else ""
+            )
 
             // 4. Network & VPN Check (MOD-04)
             updateModuleState("net_tunnel", ModuleAuditStatus.SCANNING, "Inspecting IP, ISP & VPN interfaces...")
@@ -1438,16 +1694,34 @@ class CyberGuardViewModel(
             } else {
                 printConsole("NET", "Public IP lookup unreachable • Iface: $ifaceInfo", ConsoleLevel.WARNING)
             }
+            val netDetails = listOf(
+                "Public IP: ${net.ipAddr}",
+                "ISP & Country: ${net.ispName} (${net.country})",
+                "Network Interfaces: $ifaceInfo",
+                "VPN / Proxy Check: ${net.vpnFlag}"
+            )
             if (net.isVpnActive) {
                 advisories.add(net.vpnFlag)
                 printConsole("TUNNEL", "Advisory: ${net.vpnFlag} detected on $ifaceInfo", ConsoleLevel.WARNING)
-                updateModuleState("net_tunnel", ModuleAuditStatus.WARNING, "${net.ipAddr} (${net.ispName}) • Iface: $ifaceInfo • ${net.vpnFlag}")
+                updateModuleState(
+                    "net_tunnel",
+                    ModuleAuditStatus.WARNING,
+                    "${net.ipAddr} (${net.ispName}) • Iface: $ifaceInfo • ${net.vpnFlag}",
+                    details = netDetails,
+                    remediationHint = "Confirm whether your VPN or proxy tunnel is trusted."
+                )
             } else {
-                updateModuleState("net_tunnel", ModuleAuditStatus.CLEAN, "${net.ipAddr} (${net.ispName}) • Iface: $ifaceInfo • No VPN")
+                updateModuleState(
+                    "net_tunnel",
+                    ModuleAuditStatus.CLEAN,
+                    "${net.ipAddr} (${net.ispName}) • Iface: $ifaceInfo • No VPN",
+                    details = netDetails
+                )
             }
 
             // 5. Backdoor Ports Check (MOD-05)
-            updateModuleState("tcp_backdoors", ModuleAuditStatus.SCANNING, "Scanning 7 RAT/backdoor ports...")
+            val totalBackdoorPorts = ForensicScanner.BACKDOOR_PORTS.size
+            updateModuleState("tcp_backdoors", ModuleAuditStatus.SCANNING, "Scanning $totalBackdoorPorts RAT/backdoor ports...")
             setProgress(44, "[5/12] Probing localhost RAT & backdoor TCP ports...")
             val openSpecs = scanner.probeLocalBackdoorPorts()
             val openPortsFormatted = openSpecs.map { "${it.port}/${it.name}" }
@@ -1457,14 +1731,29 @@ class CyberGuardViewModel(
             }
             _uiState.update {
                 it.copy(
-                    statPorts = if (openSpecs.isEmpty()) "7 CLOSED" else "${openSpecs.size} OPEN!"
+                    statPorts = if (openSpecs.isEmpty()) "$totalBackdoorPorts CLOSED" else "${openSpecs.size} OPEN!"
                 )
             }
+            val portDetails = ForensicScanner.BACKDOOR_PORTS.map { spec ->
+                val isOpen = openSpecs.any { it.port == spec.port }
+                "Port ${spec.port} (${spec.name}): ${if (isOpen) "OPEN LISTENER!" else "CLOSED"}"
+            }
             if (openSpecs.isEmpty()) {
-                printConsole("PORTS", "All 7 RAT/backdoor ports closed on 127.0.0.1", ConsoleLevel.SUCCESS)
-                updateModuleState("tcp_backdoors", ModuleAuditStatus.CLEAN, "All 7 RAT/backdoor ports closed on 127.0.0.1")
+                printConsole("PORTS", "All $totalBackdoorPorts RAT/backdoor ports closed on 127.0.0.1", ConsoleLevel.SUCCESS)
+                updateModuleState(
+                    "tcp_backdoors",
+                    ModuleAuditStatus.CLEAN,
+                    "All $totalBackdoorPorts RAT/backdoor ports closed on 127.0.0.1",
+                    details = portDetails
+                )
             } else {
-                updateModuleState("tcp_backdoors", ModuleAuditStatus.CRITICAL, "OPEN: ${openPortsFormatted.joinToString()}")
+                updateModuleState(
+                    "tcp_backdoors",
+                    ModuleAuditStatus.CRITICAL,
+                    "OPEN: ${openPortsFormatted.joinToString()}",
+                    details = portDetails,
+                    remediationHint = "Stop unauthorized local proxy/ADB-over-TCP services listening on localhost."
+                )
             }
 
             // 6. DNS Check (MOD-06)
@@ -1483,7 +1772,9 @@ class CyberGuardViewModel(
             updateModuleState(
                 "doh_dns",
                 if (isDnsSecure) ModuleAuditStatus.CLEAN else ModuleAuditStatus.WARNING,
-                dnsState
+                dnsState,
+                details = listOf("Encrypted DNS Verification: $dnsState"),
+                remediationHint = if (isDnsSecure) "" else "Enable Private DNS (one.one.one.one or dns.google) in Android Network Settings."
             )
 
             // 7. Installed Apps Virus & Spyware Audit (MOD-07)
@@ -1495,27 +1786,56 @@ class CyberGuardViewModel(
             } else {
                 ""
             }
-            if (pkgAudit.highRiskPackages.isNotEmpty()) {
-                threats.addAll(pkgAudit.highRiskPackages)
-                pkgAudit.highRiskPackages.forEach { pkgHit ->
-                    printConsole("SPYWARE", "Malware/Spyware App Risk: $pkgHit", ConsoleLevel.CRITICAL)
+            val pkgDetails = buildList {
+                add("Audited: ${pkgAudit.totalUserApps} apps • Verified APKs: ${pkgAudit.verifiedApkCount} • Sideloaded: ${pkgAudit.sideloadedCount}")
+                pkgAudit.detectedApps.forEach { d ->
+                    add("[${d.riskLevel}] ${d.appName} (${d.packageName}) — ${d.reason} [Source: ${d.installerLabel}]")
                 }
-                updateModuleState(
-                    "pkg_audit",
-                    ModuleAuditStatus.CRITICAL,
-                    "${pkgAudit.highRiskPackages.size} risky app(s) in ${pkgAudit.totalUserApps} audited$sampleAppsStr"
-                )
-            } else {
-                printConsole(
-                    "APPS",
-                    "${pkgAudit.totalUserApps} installed apps (${pkgAudit.verifiedApkCount} APK binaries)$sampleAppsStr verified • 0 Trojans/Spyware",
-                    ConsoleLevel.SUCCESS
-                )
-                updateModuleState(
-                    "pkg_audit",
-                    ModuleAuditStatus.CLEAN,
-                    "${pkgAudit.totalUserApps} Apps (${pkgAudit.verifiedApkCount} APKs)$sampleAppsStr • 0 Spyware"
-                )
+            }
+            if (pkgAudit.advisoryPackages.isNotEmpty()) {
+                advisories.addAll(pkgAudit.advisoryPackages)
+            }
+            when {
+                pkgAudit.highRiskPackages.isNotEmpty() -> {
+                    threats.addAll(pkgAudit.highRiskPackages)
+                    pkgAudit.highRiskPackages.forEach { pkgHit ->
+                        printConsole("SPYWARE", "Malware/Spyware App Risk: $pkgHit", ConsoleLevel.CRITICAL)
+                    }
+                    updateModuleState(
+                        "pkg_audit",
+                        ModuleAuditStatus.CRITICAL,
+                        "${pkgAudit.highRiskPackages.size} risky app(s) in ${pkgAudit.totalUserApps} audited$sampleAppsStr",
+                        details = pkgDetails,
+                        remediationHint = "Open Reports or this module's detail view to uninstall risky apps."
+                    )
+                }
+                pkgAudit.advisoryPackages.isNotEmpty() -> {
+                    printConsole(
+                        "APPS-WARN",
+                        "${pkgAudit.advisoryPackages.size} app(s) hold sensitive SMS/Call/Mic permissions ($sampleAppsStr)",
+                        ConsoleLevel.WARNING
+                    )
+                    updateModuleState(
+                        "pkg_audit",
+                        ModuleAuditStatus.WARNING,
+                        "${pkgAudit.advisoryPackages.size} permission advisory in ${pkgAudit.totalUserApps} apps$sampleAppsStr",
+                        details = pkgDetails,
+                        remediationHint = "Review sensitive permissions on listed apps in Reports."
+                    )
+                }
+                else -> {
+                    printConsole(
+                        "APPS",
+                        "${pkgAudit.totalUserApps} installed apps (${pkgAudit.verifiedApkCount} APK binaries)$sampleAppsStr verified • 0 Trojans/Spyware",
+                        ConsoleLevel.SUCCESS
+                    )
+                    updateModuleState(
+                        "pkg_audit",
+                        ModuleAuditStatus.CLEAN,
+                        "${pkgAudit.totalUserApps} Apps (${pkgAudit.verifiedApkCount} APKs)$sampleAppsStr • 0 Spyware",
+                        details = pkgDetails
+                    )
+                }
             }
 
             // 8. Multi-Engine File, APK Archive & SHA-256 Malware Scan (MOD-08)
@@ -1532,6 +1852,11 @@ class CyberGuardViewModel(
                     ConsoleLevel.INFO
                 )
             }
+            val fileDetails = buildList {
+                add("Total Scanned: ${fileScan.scannedCount} (${fileScan.userMountedCount} mounted + ${fileScan.autoDeviceFilesCount} device) • SHA-256: ${fileScan.sha256VerifiedCount}")
+                fileScan.hits.forEach { add("VIRUS/THREAT HIT: $it") }
+                fileScan.scannedFileDetails.forEach { add(it) }
+            }
             if (fileScan.hits.isNotEmpty()) {
                 threats.addAll(fileScan.hits)
                 fileScan.hits.forEach { hit ->
@@ -1540,7 +1865,9 @@ class CyberGuardViewModel(
                 updateModuleState(
                     "file_heuristics",
                     ModuleAuditStatus.CRITICAL,
-                    "${fileScan.hits.size} virus/malware hit(s) in ${fileScan.scannedCount} files!"
+                    "${fileScan.hits.size} virus/malware hit(s) in ${fileScan.scannedCount} files!",
+                    details = fileDetails,
+                    remediationHint = "Delete suspicious Downloads APKs or clear staged payloads."
                 )
             } else {
                 printConsole(
@@ -1551,7 +1878,8 @@ class CyberGuardViewModel(
                 updateModuleState(
                     "file_heuristics",
                     ModuleAuditStatus.CLEAN,
-                    "${fileScan.scannedCount} files/APKs (${fileScan.sha256VerifiedCount} SHA-256) • 0 Viruses"
+                    "${fileScan.scannedCount} files/APKs (${fileScan.sha256VerifiedCount} SHA-256) • 0 Viruses",
+                    details = fileDetails
                 )
             }
 
@@ -1563,15 +1891,22 @@ class CyberGuardViewModel(
             updateModuleState("storage_io", ModuleAuditStatus.SCANNING, "Benchmarking flash storage & free space...")
             setProgress(76, "[9/12] Auditing Storage capacity & Disk I/O latency...")
             val storageIo = scanner.auditStorageAndIo()
+            val storageWarn = storageIo.isStorageCritical || storageIo.isIoSlow
             printConsole(
                 "DISK-IO",
                 storageIo.summary,
-                if (storageIo.isStorageCritical || storageIo.isIoSlow) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS
+                if (storageWarn) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS
             )
             updateModuleState(
                 "storage_io",
-                if (storageIo.isStorageCritical || storageIo.isIoSlow) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
-                storageIo.summary
+                if (storageWarn) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
+                storageIo.summary,
+                details = listOf(
+                    String.format(Locale.US, "Used: %.1f GB / %.1f GB (%d%%)", storageIo.usedGb, storageIo.totalGb, storageIo.usagePct),
+                    String.format(Locale.US, "Available Space: %.1f GB", storageIo.freeGb),
+                    String.format(Locale.US, "Flash I/O Latency: %.2f ms", storageIo.ioWriteLatencyMs)
+                ),
+                remediationHint = if (storageWarn) "Clear app cache and unused downloads to keep flash I/O fast." else ""
             )
 
             // 10. RAM Pressure & Thermal Throttling Audit (MOD-10)
@@ -1579,15 +1914,21 @@ class CyberGuardViewModel(
             setProgress(83, "[10/12] Checking RAM pressure & thermal throttling (°C)...")
             delay(120)
             val ramThermal = scanner.auditRamAndThermal()
+            val ramWarn = ramThermal.isThermalThrottling || ramThermal.isHighRamPressure
             printConsole(
                 "THERMAL",
                 ramThermal.summary,
-                if (ramThermal.isThermalThrottling || ramThermal.isHighRamPressure) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS
+                if (ramWarn) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS
             )
             updateModuleState(
                 "ram_thermal",
-                if (ramThermal.isThermalThrottling || ramThermal.isHighRamPressure) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
-                ramThermal.summary
+                if (ramWarn) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
+                ramThermal.summary,
+                details = listOf(
+                    "Memory Load: ${ramThermal.ramUsagePct}% • Free RAM: ${ramThermal.availMb} MB",
+                    String.format(Locale.US, "Temperature: %.1f°C • Thermal Throttling: %s", ramThermal.batteryTempC, if (ramThermal.isThermalThrottling) "YES" else "NO")
+                ),
+                remediationHint = if (ramWarn) "Use Clean & Optimize to clear cache and force-stop heavy RAM apps." else ""
             )
 
             // 11. System Uptime & Background Load Audit (MOD-11)
@@ -1598,7 +1939,8 @@ class CyberGuardViewModel(
                 scanner.collectLiveBackgroundConsumers(
                     mountedFiles = _uiState.value.mountedFiles,
                     currentRamPct = ramThermal.ramUsagePct,
-                    currentCpuPct = _uiState.value.cpuLoadPct
+                    currentCpuPct = _uiState.value.cpuLoadPct,
+                    forceRefresh = true
                 )
             }
             val topAppSummary = bgSnap.topAppConsumer?.let {
@@ -1613,10 +1955,19 @@ class CyberGuardViewModel(
                 "${bgSnap.totalRunningApps} BG Apps, ${bgSnap.totalActiveFiles} Active Files (${bgSnap.openFdCount} FDs) • $topAppSummary • $topFileSummary",
                 if (uptimeLoad.needsReboot || uptimeLoad.highCpuJitter) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS
             )
+            val uptimeWarn = uptimeLoad.needsReboot || uptimeLoad.highCpuJitter
             updateModuleState(
                 "uptime_load",
-                if (uptimeLoad.needsReboot || uptimeLoad.highCpuJitter) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
-                "${uptimeLoad.uptimeFormatted} Uptime • ${bgSnap.totalRunningApps} Apps & ${bgSnap.totalActiveFiles} Files • $topAppSummary"
+                if (uptimeWarn) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
+                "${uptimeLoad.uptimeFormatted} Uptime • ${bgSnap.totalRunningApps} Apps & ${bgSnap.totalActiveFiles} Files • $topAppSummary",
+                details = buildList {
+                    add("Uptime: ${uptimeLoad.uptimeFormatted} • Reboot Needed: ${if (uptimeLoad.needsReboot) "YES" else "NO"}")
+                    add(String.format(Locale.US, "CPU Jitter: %.2f ms • Running Apps: %d • Open FDs: %d", uptimeLoad.cpuJitterMs, bgSnap.totalRunningApps, bgSnap.openFdCount))
+                    bgSnap.consumers.take(5).forEach { c ->
+                        add("${c.name} [${c.stateLabel}] — ${c.cpuPercent}% CPU, ${c.ramMb.toInt()}MB RAM")
+                    }
+                },
+                remediationHint = if (uptimeWarn) "Reboot phone or force-stop heavy background apps in Clean & Optimize." else ""
             )
 
             // 12. Battery Voltage, Health & Hardware Sensors Audit (MOD-12)
@@ -1632,7 +1983,13 @@ class CyberGuardViewModel(
             updateModuleState(
                 "battery_sensors",
                 if (batterySensors.isBatteryDegraded) ModuleAuditStatus.WARNING else ModuleAuditStatus.CLEAN,
-                batterySensors.summary
+                batterySensors.summary,
+                details = listOf(
+                    "Health: ${batterySensors.healthLabel} (${batterySensors.technology})",
+                    String.format(Locale.US, "Voltage: %dmV • Temp: %.1f°C", batterySensors.voltageMv, batterySensors.tempC),
+                    "Sensors Detected: ${batterySensors.totalSensorsCount}"
+                ),
+                remediationHint = if (batterySensors.isBatteryDegraded) "Check battery health & avoid overheating while charging." else ""
             )
 
             // Compute Overall Health Score (0-100%) & Hang Root-Cause Diagnosis
@@ -1653,10 +2010,18 @@ class CyberGuardViewModel(
                 if (healthDiag.hasHangIssues) ConsoleLevel.WARNING else ConsoleLevel.SUCCESS
             )
 
-            val statusText = if (threats.isEmpty()) {
-                "SAFE (${healthDiag.healthScore}%)"
-            } else {
-                "${threats.size} THREAT(S)"
+            val statusText = when {
+                threats.isNotEmpty() -> "${threats.size} THREAT(S)"
+                advisories.isNotEmpty() -> "${advisories.size} ADVISORY"
+                else -> "SAFE (${healthDiag.healthScore}%)"
+            }
+
+            val junkPreview = withContext(Dispatchers.IO) {
+                scanner.inspectCleanableJunkAndRam(
+                    activeUpdateApkPath = _uiState.value.downloadedApkPath,
+                    mountedFilesCount = _uiState.value.mountedFiles.size,
+                    bgSnapshot = bgSnap
+                )
             }
 
             _uiState.update {
@@ -1669,6 +2034,14 @@ class CyberGuardViewModel(
                     diskUsagePct = storageIo.usagePct,
                     batteryVoltageMv = batterySensors.voltageMv,
                     liveBgSnapshot = bgSnap,
+                    latestDetectedApps = pkgAudit.detectedApps,
+                    latestFileHits = fileScan.hits,
+                    latestAdvisories = advisories.distinct(),
+                    latestAppsAuditedCount = pkgAudit.totalUserApps,
+                    latestSideloadedCount = pkgAudit.sideloadedCount,
+                    latestFilesScannedCount = fileScan.scannedCount,
+                    latestDnsIntegrity = dnsState,
+                    junkCleanSummary = junkPreview,
                     hangDiagnosisCard = HangDiagnosisCardState(
                         isVisible = true,
                         healthScore = healthDiag.healthScore,
@@ -1691,7 +2064,7 @@ class CyberGuardViewModel(
             val fixesText = healthDiag.actionableFixes.joinToString(" ; ")
             val totalMalwareHits = fileScan.hits.size + pkgAudit.highRiskPackages.size
             val advisoriesSummary = if (advisories.isNotEmpty()) {
-                "Advisories: ${advisories.joinToString(", ")}"
+                "Advisories: ${advisories.distinct().joinToString(", ")}"
             } else {
                 ""
             }
@@ -1850,6 +2223,22 @@ class CyberGuardViewModel(
                 appendLine("==========================================================")
             }
 
+            val moduleSnapshotsJson = encodeModuleSnapshotsJson(
+                _uiState.value.auditModules.map { m ->
+                    ModuleReportSnapshot(
+                        id = m.id,
+                        code = m.code,
+                        title = m.title,
+                        category = m.category.name,
+                        status = m.status.name,
+                        summary = m.detail,
+                        details = m.details,
+                        remediationHint = m.remediationHint
+                    )
+                }
+            )
+            val detectedAppsJson = encodeDetectedAppsJson(pkgAudit.detectedApps)
+
             val entity = ScanLogEntity(
                 scanId = scanId,
                 timestamp = timestamp,
@@ -1877,7 +2266,13 @@ class CyberGuardViewModel(
                 hangDiagnosis = causesText,
                 actionableFix = fixesText,
                 telegramStatus = tgSentStatus,
-                rawLogEntry = logEntryText
+                rawLogEntry = logEntryText,
+                advisoryList = if (advisories.isEmpty()) "NONE" else advisories.distinct().joinToString(", "),
+                appsAuditedCount = pkgAudit.totalUserApps,
+                sideloadedAppsCount = pkgAudit.sideloadedCount,
+                openPortsCount = openSpecs.size,
+                detectedAppsJson = detectedAppsJson,
+                moduleBreakdownJson = moduleSnapshotsJson
             )
 
             repository.insertScanLog(entity)
@@ -3258,6 +3653,195 @@ class CyberGuardViewModel(
             InAppUpdateManager.canInstallPackages(appContext)
         ) {
             installDownloadedApk()
+        }
+    }
+
+    fun openModuleDetail(module: AuditModuleItem) {
+        _uiState.update { it.copy(selectedModuleForDetail = module) }
+    }
+
+    fun dismissModuleDetail() {
+        _uiState.update { it.copy(selectedModuleForDetail = null) }
+    }
+
+    fun openCleanOptimizeSheet() {
+        _uiState.update { it.copy(showCleanOptimizeDialog = true, lastCleanResult = null) }
+        viewModelScope.launch {
+            refreshJunkInspectionInternal()
+        }
+    }
+
+    fun dismissCleanOptimizeSheet() {
+        _uiState.update { it.copy(showCleanOptimizeDialog = false) }
+    }
+
+    fun setUseModernUi(enabled: Boolean) {
+        repository.saveUseModernUi(enabled)
+        _uiState.update { it.copy(useModernUi = enabled) }
+    }
+
+    private suspend fun refreshJunkInspectionInternal() {
+        val current = _uiState.value
+        val bg = withContext(Dispatchers.IO) {
+            scanner.collectLiveBackgroundConsumers(
+                mountedFiles = current.mountedFiles,
+                currentRamPct = current.ramUsagePct,
+                currentCpuPct = current.cpuLoadPct,
+                forceRefresh = true
+            )
+        }
+        val summary = scanner.inspectCleanableJunkAndRam(
+            activeUpdateApkPath = current.downloadedApkPath,
+            mountedFilesCount = current.mountedFiles.size,
+            bgSnapshot = bg
+        )
+        _uiState.update {
+            it.copy(
+                liveBgSnapshot = bg,
+                junkCleanSummary = summary
+            )
+        }
+    }
+
+    fun runCacheAndRamCleanup(alsoClearMountedFiles: Boolean = true) {
+        if (_uiState.value.isCleaningJunk) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCleaningJunk = true, cleaningProgressPct = 0) }
+            for (p in listOf(25, 50, 75, 90, 100)) {
+                delay(150)
+                _uiState.update { it.copy(cleaningProgressPct = p) }
+            }
+            if (alsoClearMountedFiles && _uiState.value.mountedFiles.isNotEmpty() && !_uiState.value.isScanning) {
+                _uiState.update { it.copy(mountedFiles = emptyList()) }
+                updateModuleState(
+                    "file_heuristics",
+                    ModuleAuditStatus.CLEAN,
+                    "Mounted staging cleared • Ready for scan"
+                )
+            }
+            val result = scanner.executeRealCacheAndJunkCleanup(_uiState.value.downloadedApkPath)
+            withContext(Dispatchers.Default) {
+                sampleLiveTelemetryOnce(forceHeavyRefresh = true)
+            }
+            refreshJunkInspectionInternal()
+            _uiState.update {
+                it.copy(
+                    isCleaningJunk = false,
+                    cleaningProgressPct = 100,
+                    lastCleanResult = result,
+                    ramUsagePct = result.ramAfterPct
+                )
+            }
+            printConsole("CLEANUP", result.summaryText, ConsoleLevel.SUCCESS)
+        }
+    }
+
+    private fun encodeDetectedAppsJson(apps: List<DetectedAppThreat>): String {
+        return try {
+            val arr = JSONArray()
+            apps.forEach { d ->
+                arr.put(
+                    JSONObject().apply {
+                        put("appName", d.appName)
+                        put("packageName", d.packageName)
+                        put("riskLevel", d.riskLevel)
+                        put("category", d.category)
+                        put("reason", d.reason)
+                        put("installerLabel", d.installerLabel)
+                        put("isSystemApp", d.isSystemApp)
+                    }
+                )
+            }
+            arr.toString()
+        } catch (_: Exception) {
+            "[]"
+        }
+    }
+
+    private fun encodeModuleSnapshotsJson(modules: List<ModuleReportSnapshot>): String {
+        return try {
+            val arr = JSONArray()
+            modules.forEach { m ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", m.id)
+                        put("code", m.code)
+                        put("title", m.title)
+                        put("category", m.category)
+                        put("status", m.status)
+                        put("summary", m.summary)
+                        put("remediationHint", m.remediationHint)
+                        val detArr = JSONArray()
+                        m.details.forEach { detArr.put(it) }
+                        put("details", detArr)
+                    }
+                )
+            }
+            arr.toString()
+        } catch (_: Exception) {
+            "[]"
+        }
+    }
+
+    companion object {
+        fun decodeDetectedAppsJson(raw: String): List<DetectedAppThreat> {
+            if (raw.isBlank() || raw == "[]") return emptyList()
+            return try {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        add(
+                            DetectedAppThreat(
+                                appName = obj.optString("appName", "Unknown App"),
+                                packageName = obj.optString("packageName", ""),
+                                riskLevel = obj.optString("riskLevel", "ADVISORY"),
+                                category = obj.optString("category", "Security Check"),
+                                reason = obj.optString("reason", ""),
+                                installerLabel = obj.optString("installerLabel", "Unknown"),
+                                isSystemApp = obj.optBoolean("isSystemApp", false)
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        fun decodeModuleSnapshotsJson(raw: String): List<ModuleReportSnapshot> {
+            if (raw.isBlank() || raw == "[]") return emptyList()
+            return try {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val detArr = obj.optJSONArray("details")
+                        val details = buildList {
+                            if (detArr != null) {
+                                for (j in 0 until detArr.length()) {
+                                    val line = detArr.optString(j)
+                                    if (line.isNotBlank()) add(line)
+                                }
+                            }
+                        }
+                        add(
+                            ModuleReportSnapshot(
+                                id = obj.optString("id"),
+                                code = obj.optString("code"),
+                                title = obj.optString("title"),
+                                category = obj.optString("category"),
+                                status = obj.optString("status"),
+                                summary = obj.optString("summary"),
+                                details = details,
+                                remediationHint = obj.optString("remediationHint", "")
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
     }
 

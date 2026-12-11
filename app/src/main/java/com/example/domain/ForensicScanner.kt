@@ -180,10 +180,20 @@ data class SecuritySettingsAuditResult(
     val adbEnabled: Boolean,
     val devOptionsEnabled: Boolean,
     val isEmulatorOrTestKeys: Boolean,
-    val warnings: List<String>
+    val warnings: List<String>,
+    val wifiAdbEnabled: Boolean = false,
+    val accessibilityServicesCount: Int = 0
 ) {
     val summary: String
-        get() = "USB ADB: ${if (adbEnabled) "ENABLED" else "DISABLED"} • Dev Options: ${if (devOptionsEnabled) "ON" else "OFF"} • Build: ${Build.TYPE}"
+        get() = buildString {
+            append("USB ADB: ")
+            append(if (adbEnabled) "ENABLED" else "DISABLED")
+            if (wifiAdbEnabled) append(" • Wi-Fi ADB: ON")
+            append(" • Dev Options: ")
+            append(if (devOptionsEnabled) "ON" else "OFF")
+            if (accessibilityServicesCount > 0) append(" • A11y Services: $accessibilityServicesCount")
+            append(" • Build: ${Build.TYPE}")
+        }
 }
 
 data class HardwareAuditResult(
@@ -298,13 +308,63 @@ data class NetworkAuditResult(
     val lookupSucceeded: Boolean
 )
 
+data class DetectedAppThreat(
+    val appName: String,
+    val packageName: String,
+    val riskLevel: String, // "HIGH_RISK" or "ADVISORY"
+    val category: String,
+    val reason: String,
+    val installerLabel: String,
+    val isSystemApp: Boolean = false
+)
+
+data class ModuleReportSnapshot(
+    val id: String,
+    val code: String,
+    val title: String,
+    val category: String,
+    val status: String,
+    val summary: String,
+    val details: List<String> = emptyList(),
+    val remediationHint: String = ""
+)
+
+data class JunkCleanItem(
+    val id: String,
+    val title: String,
+    val detail: String,
+    val sizeBytes: Long,
+    val category: String,
+    val isSafeAutoClean: Boolean = true
+)
+
+data class JunkCleanSummary(
+    val totalCleanableBytes: Long = 0L,
+    val cacheFilesCount: Int = 0,
+    val staleApkCount: Int = 0,
+    val tempFilesCount: Int = 0,
+    val items: List<JunkCleanItem> = emptyList(),
+    val heavyRamApps: List<ActiveResourceConsumer> = emptyList()
+)
+
+data class CleanExecutionResult(
+    val freedBytes: Long,
+    val freedFilesCount: Int,
+    val ramBeforePct: Int,
+    val ramAfterPct: Int,
+    val availRamBeforeMb: Long,
+    val availRamAfterMb: Long,
+    val summaryText: String
+)
+
 data class PackageAuditResult(
     val totalUserApps: Int,
     val sideloadedCount: Int,
     val highRiskPackages: List<String>,
     val verifiedApkCount: Int = totalUserApps,
     val advisoryPackages: List<String> = emptyList(),
-    val sampleAppNames: List<String> = emptyList()
+    val sampleAppNames: List<String> = emptyList(),
+    val detectedApps: List<DetectedAppThreat> = emptyList()
 )
 
 data class FileScanSummary(
@@ -313,7 +373,8 @@ data class FileScanSummary(
     val userMountedCount: Int = scannedCount,
     val autoDeviceFilesCount: Int = 0,
     val sha256VerifiedCount: Int = scannedCount,
-    val sampleHashes: List<String> = emptyList()
+    val sampleHashes: List<String> = emptyList(),
+    val scannedFileDetails: List<String> = emptyList()
 )
 
 data class TelegramSendResult(
@@ -342,7 +403,8 @@ class ForensicScanner(
             BackdoorPortSpec(8080, "LOCAL_INTERCEPT_PROXY"),
             BackdoorPortSpec(1337, "BACKDOOR_BIND_SHELL"),
             BackdoorPortSpec(27042, "FRIDA_RPC_SERVER"),
-            BackdoorPortSpec(6667, "IRC_BOTNET_C2")
+            BackdoorPortSpec(6667, "IRC_BOTNET_C2"),
+            BackdoorPortSpec(5555, "ADB_OVER_TCP")
         )
 
         val SU_BINARY_PATHS = listOf(
@@ -354,7 +416,19 @@ class ForensicScanner(
             "/data/local/xbin/su",
             "/data/local/bin/su",
             "/data/local/su",
-            "/su/bin/su"
+            "/su/bin/su",
+            "/data/adb/magisk",
+            "/data/adb/ksu",
+            "/data/adb/apatch",
+            "/sbin/.magisk"
+        )
+
+        val ROOT_MANAGER_PACKAGES = listOf(
+            "com.topjohnwu.magisk",
+            "me.weishu.kernelsu",
+            "me.bmax.apatch",
+            "eu.chainfire.supersu",
+            "com.kingroot.kinguser"
         )
 
         val MALWARE_SIGNATURES = listOf(
@@ -665,17 +739,18 @@ class ForensicScanner(
 
         var ioLatencyMs = cachedIoLatencyMs
         if (refreshHeavyHw) {
+            val probeFile = File(context.cacheDir, "cg_live_io_probe.tmp")
             try {
-                val probeFile = File(context.cacheDir, "cg_live_io_probe.tmp")
                 val payload = ByteArray(4 * 1024) { 0x3C }
                 val ns = measureNanoTime {
                     probeFile.writeBytes(payload)
                     probeFile.readBytes()
-                    probeFile.delete()
                 }
                 ioLatencyMs = ((ns / 1_000_000.0).coerceAtLeast(0.2) * 10.0).roundToInt() / 10.0
                 cachedIoLatencyMs = ioLatencyMs
             } catch (_: Exception) {
+            } finally {
+                runCatching { probeFile.delete() }
             }
             lastHeavyHwSampleMs = nowHwMs
         }
@@ -728,9 +803,27 @@ class ForensicScanner(
         for (path in SU_BINARY_PATHS) {
             try {
                 if (File(path).exists()) {
-                    indicators.add("SU_Binary_Present($path)")
+                    indicators.add("Root_Artifact_Present($path)")
                 }
             } catch (_: Exception) {
+            }
+        }
+
+        val pm = context.packageManager
+        for (rootPkg in ROOT_MANAGER_PACKAGES) {
+            val installed = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(rootPkg, PackageManager.PackageInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(rootPkg, 0)
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (installed) {
+                indicators.add("Root_Manager_App($rootPkg)")
             }
         }
 
@@ -756,6 +849,11 @@ class ForensicScanner(
         } catch (_: Exception) {
             false
         }
+        val wifiAdbEnabled = try {
+            Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
+        } catch (_: Exception) {
+            false
+        }
         val devEnabled = try {
             Settings.Global.getInt(
                 context.contentResolver,
@@ -765,9 +863,24 @@ class ForensicScanner(
         } catch (_: Exception) {
             false
         }
+        val a11yServicesCount = try {
+            val raw = Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ).orEmpty()
+            raw.split(':').count { it.isNotBlank() }
+        } catch (_: Exception) {
+            0
+        }
 
         if (adbEnabled) {
             warnings.add("USB_ADB_Debugging_Enabled")
+        }
+        if (wifiAdbEnabled) {
+            warnings.add("Wireless_ADB_Debugging_Enabled")
+        }
+        if (a11yServicesCount > 0) {
+            warnings.add("Active_Accessibility_Services($a11yServicesCount)")
         }
 
         val fingerprint = Build.FINGERPRINT.orEmpty()
@@ -778,7 +891,9 @@ class ForensicScanner(
             adbEnabled = adbEnabled,
             devOptionsEnabled = devEnabled,
             isEmulatorOrTestKeys = isTestKeys,
-            warnings = warnings
+            warnings = warnings,
+            wifiAdbEnabled = wifiAdbEnabled,
+            accessibilityServicesCount = a11yServicesCount
         )
     }
 
@@ -865,16 +980,17 @@ class ForensicScanner(
 
         // Perform a real 64KB flash I/O write-read-delete benchmark in cacheDir
         var ioLatencyMs = 1.8
+        val tempFile = File(context.cacheDir, "cg_io_probe.tmp")
         try {
-            val tempFile = File(context.cacheDir, "cg_io_probe.tmp")
             val testBlock = ByteArray(64 * 1024) { 0x5A }
             val elapsedNs = measureNanoTime {
                 tempFile.writeBytes(testBlock)
                 tempFile.readBytes()
-                tempFile.delete()
             }
             ioLatencyMs = (elapsedNs / 1_000_000.0).coerceAtLeast(0.2)
         } catch (_: Exception) {
+        } finally {
+            runCatching { tempFile.delete() }
         }
 
         StorageIoAuditResult(
@@ -1010,6 +1126,10 @@ class ForensicScanner(
                     }
                     BatteryManager.BATTERY_HEALTH_COLD -> healthLabel = "COLD"
                     else -> healthLabel = "NORMAL"
+                }
+                if (tempC >= 43.0f) {
+                    isDegraded = true
+                    if (healthLabel == "GOOD") healthLabel = "HIGH_TEMP"
                 }
             }
         } catch (_: Exception) {
@@ -1880,19 +2000,33 @@ class ForensicScanner(
         // 3. Check if local interface is active
         val localIp = findLocalIpv4Address()
         if (!localIp.isNullOrBlank()) {
-            "SECURE (System Resolver • $localIp)"
+            "UNVERIFIED (DoH Unreachable • System DNS $localIp)"
         } else {
-            "OFFLINE (Local Resolver)"
+            "OFFLINE (No Active Network)"
         }
     }
 
     /**
-     * Discovers all visible installed & launchable packages on Android 11-15 real devices
-     * by merging getInstalledPackages with queryIntentActivities(ACTION_MAIN / CATEGORY_LAUNCHER).
+     * Discovers all visible installed, launchable, boot-receiver & accessibility packages on Android 11-16
+     * using Play-compliant intent queries merged with getInstalledPackages.
      */
     private fun discoverAllVisibleDevicePackages(flags: Int): List<PackageInfo> {
         val pm = context.packageManager
         val byPkgName = linkedMapOf<String, PackageInfo>()
+
+        fun tryRecordPackage(pkgName: String?) {
+            if (pkgName.isNullOrBlank() || byPkgName.containsKey(pkgName)) return
+            try {
+                val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(pkgName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkgName, flags)
+                }
+                byPkgName[pkgName] = pkgInfo
+            } catch (_: Exception) {
+            }
+        }
 
         try {
             val directList: List<PackageInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1909,7 +2043,6 @@ class ForensicScanner(
         } catch (_: Exception) {
         }
 
-        // Also query all launchable activities (matches <queries> in AndroidManifest.xml on Android 11-15)
         val intents = listOf(
             Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
             Intent(Intent.ACTION_MAIN),
@@ -1924,22 +2057,39 @@ class ForensicScanner(
                     pm.queryIntentActivities(queryIntent, 0)
                 }
                 for (ri in resolves) {
-                    val pkgName = ri.activityInfo?.packageName ?: continue
-                    if (!byPkgName.containsKey(pkgName)) {
-                        try {
-                            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                pm.getPackageInfo(pkgName, PackageManager.PackageInfoFlags.of(flags.toLong()))
-                            } else {
-                                @Suppress("DEPRECATION")
-                                pm.getPackageInfo(pkgName, flags)
-                            }
-                            byPkgName[pkgName] = pkgInfo
-                        } catch (_: Exception) {
-                        }
-                    }
+                    tryRecordPackage(ri.activityInfo?.packageName)
                 }
             } catch (_: Exception) {
             }
+        }
+
+        // Also discover stealth non-launcher apps via BOOT_COMPLETED receivers & Accessibility services
+        try {
+            val bootIntent = Intent(Intent.ACTION_BOOT_COMPLETED)
+            val receivers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryBroadcastReceivers(bootIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryBroadcastReceivers(bootIntent, 0)
+            }
+            for (ri in receivers) {
+                tryRecordPackage(ri.activityInfo?.packageName)
+            }
+        } catch (_: Exception) {
+        }
+
+        try {
+            val a11yIntent = Intent("android.accessibilityservice.AccessibilityService")
+            val services = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentServices(a11yIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentServices(a11yIntent, 0)
+            }
+            for (ri in services) {
+                tryRecordPackage(ri.serviceInfo?.packageName)
+            }
+        } catch (_: Exception) {
         }
 
         return byPkgName.values.toList()
@@ -1973,6 +2123,7 @@ class ForensicScanner(
             val riskyList = mutableListOf<String>()
             val advisoryList = mutableListOf<String>()
             val sampleAppLabels = mutableListOf<String>()
+            val detectedApps = mutableListOf<DetectedAppThreat>()
             val trustedInstallers = setOf(
                 "com.android.vending",
                 "com.google.android.packageinstaller",
@@ -1986,31 +2137,23 @@ class ForensicScanner(
                 val appInfo = pkg.applicationInfo ?: continue
                 val isSystemApp = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
 
-                if (sampleAppLabels.size < 5) {
-                    val label = try {
-                        pm.getApplicationLabel(appInfo).toString().trim()
-                    } catch (_: Exception) {
-                        ""
-                    }
-                    if (label.isNotBlank() && !label.contains(".") && !sampleAppLabels.contains(label)) {
-                        sampleAppLabels.add(label)
-                    }
+                val label = try {
+                    pm.getApplicationLabel(appInfo).toString().trim()
+                } catch (_: Exception) {
+                    ""
+                }.ifBlank { pkgName.substringAfterLast('.').replaceFirstChar { it.uppercase() } }
+
+                if (sampleAppLabels.size < 5 && !label.contains(".") && !sampleAppLabels.contains(label)) {
+                    sampleAppLabels.add(label)
                 }
 
-                // Verify APK binary exists and has valid ZIP/APK magic header (50 4B 03 04)
+                // Verify APK binary exists and is readable
                 val apkPath = appInfo.publicSourceDir
                 if (!apkPath.isNullOrBlank()) {
                     val apkFile = File(apkPath)
                     if (apkFile.exists() && apkFile.length() > 4L) {
                         verifiedApks++
                     }
-                }
-
-                // 1. Check against known Malware / RAT / Stalkerware / Rootkit package signatures
-                val lowerPkg = pkgName.lowercase(Locale.US)
-                if (KNOWN_MALWARE_PACKAGES.any { lowerPkg.contains(it) }) {
-                    riskyList.add("Malware_Package_Signature($pkgName)")
-                    continue
                 }
 
                 val installer = try {
@@ -2024,9 +2167,36 @@ class ForensicScanner(
                     null
                 }
 
+                val installerLabel = when (installer) {
+                    "com.android.vending" -> "Google Play Store"
+                    "com.sec.android.app.samsungapps" -> "Galaxy Store"
+                    "com.xiaomi.mipicks" -> "Xiaomi GetApps"
+                    "com.google.android.packageinstaller", "com.android.packageinstaller" -> "Package Installer"
+                    null, "" -> if (isSystemApp) "System Partition" else "Sideloaded / Unknown"
+                    else -> installer
+                }
+
                 val isSideloadedUserApp = !isSystemApp && (installer.isNullOrBlank() || !trustedInstallers.contains(installer))
                 if (!isSystemApp && installer.isNullOrBlank()) {
                     sideloaded++
+                }
+
+                // 1. Check against known Malware / RAT / Stalkerware / Rootkit package signatures
+                val lowerPkg = pkgName.lowercase(Locale.US)
+                if (KNOWN_MALWARE_PACKAGES.any { lowerPkg.contains(it) }) {
+                    riskyList.add("Malware_Package_Signature($pkgName)")
+                    detectedApps.add(
+                        DetectedAppThreat(
+                            appName = label,
+                            packageName = pkgName,
+                            riskLevel = "HIGH_RISK",
+                            category = "Known Malware / RAT Signature",
+                            reason = "Package matches known spyware, RAT, or exploit signature list.",
+                            installerLabel = installerLabel,
+                            isSystemApp = isSystemApp
+                        )
+                    )
+                    continue
                 }
 
                 // 2. Check dangerous Spyware / Banking Trojan permission combinations on non-system apps
@@ -2047,16 +2217,95 @@ class ForensicScanner(
                         perms.contains("android.permission.RECEIVE_BOOT_COMPLETED") &&
                         perms.contains("android.permission.READ_SMS")
 
-                    if (hasOverlayTrojan) {
-                        riskyList.add("Banking_Overlay_Trojan_Risk($pkgName)")
-                    } else if (hasDropperCombo) {
-                        riskyList.add("Silent_APK_Dropper_Risk($pkgName)")
-                    } else if (hasSmsIntercept && isSideloadedUserApp) {
-                        riskyList.add("Sideloaded_SMS_Spyware_Risk($pkgName)")
-                    } else if (hasCallSpy && isSideloadedUserApp) {
-                        riskyList.add("Sideloaded_CallAudio_Spyware_Risk($pkgName)")
-                    } else if (hasSmsIntercept || hasCallSpy) {
-                        advisoryList.add("Sensitive_Permissions($pkgName)")
+                    when {
+                        hasOverlayTrojan -> {
+                            riskyList.add("Banking_Overlay_Trojan_Risk($pkgName)")
+                            detectedApps.add(
+                                DetectedAppThreat(
+                                    appName = label,
+                                    packageName = pkgName,
+                                    riskLevel = "HIGH_RISK",
+                                    category = "Overlay / Accessibility Trojan Risk",
+                                    reason = "Combines Internet + Screen Overlay + Accessibility control.",
+                                    installerLabel = installerLabel,
+                                    isSystemApp = false
+                                )
+                            )
+                        }
+                        hasDropperCombo -> {
+                            riskyList.add("Silent_APK_Dropper_Risk($pkgName)")
+                            detectedApps.add(
+                                DetectedAppThreat(
+                                    appName = label,
+                                    packageName = pkgName,
+                                    riskLevel = "HIGH_RISK",
+                                    category = "APK Dropper Risk",
+                                    reason = "Combines Internet + Install Packages + Boot Receiver + SMS access.",
+                                    installerLabel = installerLabel,
+                                    isSystemApp = false
+                                )
+                            )
+                        }
+                        hasSmsIntercept && isSideloadedUserApp -> {
+                            riskyList.add("Sideloaded_SMS_Spyware_Risk($pkgName)")
+                            detectedApps.add(
+                                DetectedAppThreat(
+                                    appName = label,
+                                    packageName = pkgName,
+                                    riskLevel = "HIGH_RISK",
+                                    category = "Sideloaded SMS Spyware",
+                                    reason = "Sideloaded app requesting Internet + Read/Receive SMS.",
+                                    installerLabel = installerLabel,
+                                    isSystemApp = false
+                                )
+                            )
+                        }
+                        hasCallSpy && isSideloadedUserApp -> {
+                            riskyList.add("Sideloaded_CallAudio_Spyware_Risk($pkgName)")
+                            detectedApps.add(
+                                DetectedAppThreat(
+                                    appName = label,
+                                    packageName = pkgName,
+                                    riskLevel = "HIGH_RISK",
+                                    category = "Sideloaded Call/Mic Spyware",
+                                    reason = "Sideloaded app requesting Internet + Call Log + Microphone recording.",
+                                    installerLabel = installerLabel,
+                                    isSystemApp = false
+                                )
+                            )
+                        }
+                        hasSmsIntercept || hasCallSpy -> {
+                            advisoryList.add("Sensitive_Permissions($pkgName)")
+                            detectedApps.add(
+                                DetectedAppThreat(
+                                    appName = label,
+                                    packageName = pkgName,
+                                    riskLevel = "ADVISORY",
+                                    category = "Sensitive Permissions",
+                                    reason = if (hasSmsIntercept) {
+                                        "Requests Internet + SMS Read/Receive permissions."
+                                    } else {
+                                        "Requests Internet + Call Log + Audio recording permissions."
+                                    },
+                                    installerLabel = installerLabel,
+                                    isSystemApp = false
+                                )
+                            )
+                        }
+                        isSideloadedUserApp && perms.contains("android.permission.REQUEST_INSTALL_PACKAGES") -> {
+                            advisoryList.add("Sideloaded_Installer_Capability($pkgName)")
+                            detectedApps.add(
+                                DetectedAppThreat(
+                                    appName = label,
+                                    packageName = pkgName,
+                                    riskLevel = "ADVISORY",
+                                    category = "Sideloaded APK Installer",
+                                    reason = "Installed outside Play Store and can request installing other APKs.",
+                                    installerLabel = installerLabel,
+                                    isSystemApp = false
+                                )
+                            )
+                        }
                     }
                 }
             }
@@ -2065,19 +2314,21 @@ class ForensicScanner(
             PackageAuditResult(
                 totalUserApps = totalAudited,
                 sideloadedCount = sideloaded,
-                highRiskPackages = riskyList,
-                verifiedApkCount = verifiedApks.coerceAtLeast(totalAudited),
-                advisoryPackages = advisoryList,
-                sampleAppNames = sampleAppLabels
+                highRiskPackages = riskyList.distinct(),
+                verifiedApkCount = verifiedApks,
+                advisoryPackages = advisoryList.distinct(),
+                sampleAppNames = sampleAppLabels,
+                detectedApps = detectedApps
             )
         } catch (_: Exception) {
             PackageAuditResult(
                 totalUserApps = 1,
                 sideloadedCount = 0,
                 highRiskPackages = emptyList(),
-                verifiedApkCount = 1,
+                verifiedApkCount = 0,
                 advisoryPackages = emptyList(),
-                sampleAppNames = emptyList()
+                sampleAppNames = emptyList(),
+                detectedApps = emptyList()
             )
         }
     }
@@ -2174,6 +2425,7 @@ class ForensicScanner(
     ): FileScanSummary = withContext(Dispatchers.IO) {
         val hits = mutableListOf<String>()
         val sampleHashes = mutableListOf<String>()
+        val fileDetails = mutableListOf<String>()
         val list = files.take(100)
         var sha256Count = 0
 
@@ -2269,6 +2521,9 @@ class ForensicScanner(
                     }
                     hits.addAll(zipHits)
                 }
+                if (fileDetails.size < 12) {
+                    fileDetails.add("Mounted: $name (${bytes.size / 1024}KB • SHA256:$sha256Short • Hdr:$hexHeader)")
+                }
             }
         }
 
@@ -2276,7 +2531,7 @@ class ForensicScanner(
         // internal app storage/cache files, and accessible Download/temp files
         var autoDeviceScanned = 0
         if (includeSystemAutoScan) {
-            val candidateFiles = mutableListOf<Pair<String, File>>()
+            val candidateFiles = mutableListOf<Triple<String, File, Boolean>>()
 
             // 2a. Collect installed APK binaries on the device using full package discovery
             try {
@@ -2299,29 +2554,30 @@ class ForensicScanner(
                     val path = pkg.applicationInfo?.publicSourceDir ?: continue
                     val f = File(path)
                     if (f.exists() && f.canRead()) {
-                        candidateFiles.add("${pkg.packageName}.apk" to f)
+                        candidateFiles.add(Triple("${pkg.packageName}.apk", f, false))
                     }
                 }
             } catch (_: Exception) {
             }
 
             // 2b. Collect accessible files in Download, cacheDir, filesDir, and /data/local/tmp
+            val downloadsDir = try {
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            } catch (_: Exception) {
+                null
+            }
             val scanDirs = listOfNotNull(
-                try {
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                } catch (_: Exception) {
-                    null
-                },
-                context.filesDir,
-                context.cacheDir,
-                File("/data/local/tmp")
+                downloadsDir?.let { it to true },
+                context.filesDir to false,
+                context.cacheDir to false,
+                File("/data/local/tmp") to true
             )
-            for (dir in scanDirs) {
+            for ((dir, isExternalOrTemp) in scanDirs) {
                 try {
                     val children = dir.listFiles().orEmpty()
-                    for (child in children.take(8)) {
+                    for (child in children.take(10)) {
                         if (child.isFile && child.canRead() && child.length() > 0L) {
-                            candidateFiles.add(child.name to child)
+                            candidateFiles.add(Triple(child.name, child, isExternalOrTemp))
                         }
                     }
                 } catch (_: Exception) {
@@ -2329,11 +2585,14 @@ class ForensicScanner(
             }
 
             val seenPaths = mutableSetOf<String>()
-            for ((displayName, diskFile) in candidateFiles) {
+            for ((displayName, diskFile, isExternalOrTemp) in candidateFiles) {
                 if (!seenPaths.add(diskFile.absolutePath)) continue
-                if (autoDeviceScanned >= 18) break
+                if (autoDeviceScanned >= 22) break
 
                 try {
+                    if (isExternalOrTemp && displayName.startsWith(".") && displayName != ".nomedia") {
+                        hits.add("Hidden_File: $displayName")
+                    }
                     if (DOUBLE_EXT_REGEX.containsMatchIn(displayName)) {
                         hits.add("Double_Ext_Trojan: $displayName")
                     }
@@ -2351,6 +2610,18 @@ class ForensicScanner(
                         if (sampleHashes.size < 6) {
                             sampleHashes.add("$displayName [SHA256:$sha]")
                         }
+                        if (fileDetails.size < 14) {
+                            fileDetails.add("Device: $displayName (${diskFile.length() / 1024}KB • SHA256:$sha)")
+                        }
+
+                        val hexHdr = (0 until slice.size.coerceAtMost(4)).joinToString("") { idx ->
+                            String.format(Locale.US, "%02X", slice[idx].toInt() and 0xFF)
+                        }
+                        if (isExternalOrTemp && (DISGUISED_MEDIA_REGEX.containsMatchIn(displayName) || DOUBLE_EXT_REGEX.containsMatchIn(displayName))) {
+                            if (hexHdr.startsWith("4D5A") || hexHdr.startsWith("7F454C46") || hexHdr.startsWith("6465780A")) {
+                                hits.add("Disguised_Executable_Header($hexHdr): $displayName")
+                            }
+                        }
 
                         val sampleStr = String(slice, StandardCharsets.UTF_8)
                         for (sig in APK_INTERNAL_EXPLOIT_SIGNATURES) {
@@ -2358,6 +2629,14 @@ class ForensicScanner(
                                 hits.add("Malware_Signature[$sig]: $displayName")
                                 break
                             }
+                        }
+
+                        // Deep-inspect Downloads/temp APK archives
+                        if (isExternalOrTemp && hexHdr.startsWith("504B0304") && diskFile.length() <= 64L * 1024L * 1024L) {
+                            val zipHits = inspectZipOrApkEntries(displayName) {
+                                FileInputStream(diskFile)
+                            }
+                            hits.addAll(zipHits)
                         }
                     }
                 } catch (_: Exception) {
@@ -2372,7 +2651,216 @@ class ForensicScanner(
             userMountedCount = list.size,
             autoDeviceFilesCount = autoDeviceScanned,
             sha256VerifiedCount = sha256Count,
-            sampleHashes = sampleHashes
+            sampleHashes = sampleHashes,
+            scannedFileDetails = fileDetails
+        )
+    }
+
+    /**
+     * Audits real cleanable junk/cache inside CyberGuard app directories and highlights
+     * top background RAM/CPU consumers that users can force-stop in Android App Info.
+     */
+    suspend fun inspectCleanableJunkAndRam(
+        activeUpdateApkPath: String?,
+        mountedFilesCount: Int,
+        bgSnapshot: LiveBackgroundAuditSnapshot
+    ): JunkCleanSummary = withContext(Dispatchers.IO) {
+        val items = mutableListOf<JunkCleanItem>()
+        var cacheFilesCount = 0
+        var cacheBytes = 0L
+        var staleApkCount = 0
+        var staleApkBytes = 0L
+        var tempFilesCount = 0
+        var tempBytes = 0L
+
+        val activeUpdateCanonical = activeUpdateApkPath?.let {
+            runCatching { File(it).canonicalPath }.getOrNull()
+        }
+
+        fun walkCacheDir(dir: File?) {
+            if (dir == null || !dir.exists()) return
+            val children = dir.listFiles().orEmpty()
+            for (child in children) {
+                if (child.isDirectory) {
+                    walkCacheDir(child)
+                } else if (child.isFile) {
+                    val canonical = runCatching { child.canonicalPath }.getOrNull()
+                    if (activeUpdateCanonical != null && canonical == activeUpdateCanonical) {
+                        continue
+                    }
+                    val len = child.length().coerceAtLeast(0L)
+                    when {
+                        child.name.endsWith(".apk", ignoreCase = true) -> {
+                            staleApkCount++
+                            staleApkBytes += len
+                        }
+                        child.name.endsWith(".tmp", ignoreCase = true) ||
+                            child.name.endsWith(".bak", ignoreCase = true) -> {
+                            tempFilesCount++
+                            tempBytes += len
+                        }
+                        else -> {
+                            cacheFilesCount++
+                            cacheBytes += len
+                        }
+                    }
+                }
+            }
+        }
+
+        walkCacheDir(context.cacheDir)
+        walkCacheDir(context.codeCacheDir)
+        runCatching { walkCacheDir(context.externalCacheDir) }
+
+        // Check leftover .tmp files in filesDir without touching active configs
+        runCatching {
+            context.filesDir.listFiles().orEmpty().forEach { child ->
+                if (child.isFile && (child.name.endsWith(".tmp", ignoreCase = true) || child.name.endsWith(".bak", ignoreCase = true))) {
+                    tempFilesCount++
+                    tempBytes += child.length().coerceAtLeast(0L)
+                }
+            }
+        }
+
+        if (cacheFilesCount > 0 || cacheBytes > 0L) {
+            items.add(
+                JunkCleanItem(
+                    id = "app_cache",
+                    title = "App Temporary & Web Cache",
+                    detail = "$cacheFilesCount cached file(s) inside app cache directories",
+                    sizeBytes = cacheBytes,
+                    category = "CACHE"
+                )
+            )
+        }
+        if (staleApkCount > 0 || staleApkBytes > 0L) {
+            items.add(
+                JunkCleanItem(
+                    id = "stale_apks",
+                    title = "Old Downloaded Installer APKs",
+                    detail = "$staleApkCount outdated APK package(s) in update cache",
+                    sizeBytes = staleApkBytes,
+                    category = "APK_JUNK"
+                )
+            )
+        }
+        if (tempFilesCount > 0 || tempBytes > 0L) {
+            items.add(
+                JunkCleanItem(
+                    id = "temp_probes",
+                    title = "Residual Scan Temp Buffers",
+                    detail = "$tempFilesCount temporary benchmark/probe file(s)",
+                    sizeBytes = tempBytes,
+                    category = "TEMP"
+                )
+            )
+        }
+        if (mountedFilesCount > 0) {
+            items.add(
+                JunkCleanItem(
+                    id = "staged_files",
+                    title = "Staged Scan Queue",
+                    detail = "$mountedFilesCount mounted test/scan file(s) held in memory",
+                    sizeBytes = 0L,
+                    category = "MEMORY"
+                )
+            )
+        }
+
+        val heavyApps = bgSnapshot.consumers
+            .filter {
+                it.kind == ResourceConsumerKind.APP_PROCESS &&
+                    !it.packageOrPath.startsWith("system_server") &&
+                    it.packageOrPath != context.packageName
+            }
+            .take(5)
+
+        JunkCleanSummary(
+            totalCleanableBytes = cacheBytes + staleApkBytes + tempBytes,
+            cacheFilesCount = cacheFilesCount,
+            staleApkCount = staleApkCount,
+            tempFilesCount = tempFilesCount,
+            items = items,
+            heavyRamApps = heavyApps
+        )
+    }
+
+    /**
+     * Executes genuine cleanup on CyberGuard's cache, codeCache, externalCache, stale update APKs,
+     * and temporary files, then measures real system RAM availability before & after.
+     */
+    suspend fun executeRealCacheAndJunkCleanup(
+        activeUpdateApkPath: String?
+    ): CleanExecutionResult = withContext(Dispatchers.IO) {
+        val ramBefore = auditRamAndThermal()
+        val activeUpdateCanonical = activeUpdateApkPath?.let {
+            runCatching { File(it).canonicalPath }.getOrNull()
+        }
+
+        var freedBytes = 0L
+        var freedFiles = 0
+
+        fun cleanDirContents(dir: File?, isRootDir: Boolean) {
+            if (dir == null || !dir.exists()) return
+            val children = dir.listFiles().orEmpty()
+            for (child in children) {
+                if (child.isDirectory) {
+                    cleanDirContents(child, isRootDir = false)
+                    if (!isRootDir && child.listFiles().isNullOrEmpty()) {
+                        runCatching { child.delete() }
+                    }
+                } else if (child.isFile) {
+                    val canonical = runCatching { child.canonicalPath }.getOrNull()
+                    if (activeUpdateCanonical != null && canonical == activeUpdateCanonical) {
+                        continue
+                    }
+                    val len = child.length().coerceAtLeast(0L)
+                    if (runCatching { child.delete() }.getOrDefault(false)) {
+                        freedBytes += len
+                        freedFiles++
+                    }
+                }
+            }
+        }
+
+        cleanDirContents(context.cacheDir, isRootDir = true)
+        cleanDirContents(context.codeCacheDir, isRootDir = true)
+        runCatching { cleanDirContents(context.externalCacheDir, isRootDir = true) }
+
+        runCatching {
+            context.filesDir.listFiles().orEmpty().forEach { child ->
+                if (child.isFile && (child.name.endsWith(".tmp", ignoreCase = true) || child.name.endsWith(".bak", ignoreCase = true))) {
+                    val len = child.length().coerceAtLeast(0L)
+                    if (runCatching { child.delete() }.getOrDefault(false)) {
+                        freedBytes += len
+                        freedFiles++
+                    }
+                }
+            }
+        }
+
+        // Release unreferenced JVM heap objects cleanly
+        runCatching {
+            System.gc()
+            System.runFinalization()
+        }
+
+        val ramAfter = auditRamAndThermal()
+        val freedMbText = if (freedBytes >= 1024L * 1024L) {
+            String.format(Locale.US, "%.2f MB", freedBytes / (1024.0 * 1024.0))
+        } else {
+            "${(freedBytes / 1024L)} KB"
+        }
+
+        val summary = "Cleaned $freedFiles file(s) ($freedMbText) • Free RAM: ${ramAfter.availMb}MB (${ramAfter.ramUsagePct}% used)"
+        CleanExecutionResult(
+            freedBytes = freedBytes,
+            freedFilesCount = freedFiles,
+            ramBeforePct = ramBefore.ramUsagePct,
+            ramAfterPct = ramAfter.ramUsagePct,
+            availRamBeforeMb = ramBefore.availMb,
+            availRamAfterMb = ramAfter.availMb,
+            summaryText = summary
         )
     }
 
